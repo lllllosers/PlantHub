@@ -210,17 +210,39 @@ bool historyExpired(LocalDay fileDay, LocalDay today, std::uint32_t keepDays) {
            static_cast<std::uint64_t>(today) - static_cast<std::uint64_t>(fileDay) >= keepDays;
 }
 
+bool historyCleanupAllowed(std::optional<LocalDay> today, std::optional<LocalDay> newest) {
+    return today && (!newest || *newest <= *today);
+}
+
+bool historyAppendFits(std::size_t capacity, std::size_t used, std::size_t bytes) {
+    constexpr std::size_t appendHeadroom = 2 * 4096;
+    const auto budget = capacity - capacity / 5;
+    return used <= budget && budget - used >= appendHeadroom && bytes <= budget - used - appendHeadroom;
+}
+
+bool HistoryClock::confirmUtc(ClockSample confirmed) {
+    anchor_.reset();
+    const auto time = confirmed.utc ? localTime(*confirmed.utc, 0) : std::nullopt;
+    if (!time || !representableDay(time->day) || (highWater_ && *confirmed.utc < *highWater_) ||
+        (last_ && confirmed.monotonicMs < last_->monotonicMs)) {
+        return false;
+    }
+    anchor_ = last_ = confirmed;
+    return true;
+}
+
 std::optional<LocalDay> HistoryClock::observe(ClockSample now) {
+    const auto previous = last_;
+    if (!previous || now.monotonicMs >= previous->monotonicMs) {
+        last_ = now;
+    }
     const auto time = now.utc ? localTime(*now.utc, 0) : std::nullopt;
-    if (!time || !representableDay(time->day) || (highWater_ && *now.utc < *highWater_) ||
-        (last_ && now.monotonicMs < last_->monotonicMs)) {
+    if (!anchor_ || !previous || !time || !representableDay(time->day) ||
+        (highWater_ && *now.utc < *highWater_) ||
+        !consistentClockSamples(*previous, now) || !consistentClockSamples(*anchor_, now)) {
         anchor_.reset();
         return {};
     }
-    if (!last_ || !anchor_ || !consistentClockSamples(*last_, now) || !consistentClockSamples(*anchor_, now)) {
-        anchor_ = now;
-    }
-    last_ = now;
     if (now.monotonicMs - anchor_->monotonicMs < clockConfirmationMs) {
         return {};
     }

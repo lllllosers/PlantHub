@@ -19,6 +19,7 @@ public:
     bool writeIrrigation(const core::IrrigationRecord& record) override;
     HistoryStatus lastWriteStatus() const { return lastWriteStatus_; }
 
+    bool confirmCleanupUtc(core::ClockSample confirmed) { return clock_.confirmUtc(confirmed); }
     HistoryStatus maintain(const core::SystemConfig& config, core::ClockSample now);
     bool list(HistoryKind kind, const FileVisitor& visit) const;
     bool stream(HistoryKind kind, std::string_view filename, const ChunkVisitor& visit) const;

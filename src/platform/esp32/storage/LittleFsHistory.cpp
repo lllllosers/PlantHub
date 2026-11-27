@@ -18,7 +18,6 @@ constexpr char mountPath[] = "/littlefs";
 constexpr char historyRoot[] = "/littlefs/history";
 constexpr char monitoringDirectory[] = "/littlefs/history/monitoring";
 constexpr char irrigationDirectory[] = "/littlefs/history/irrigation";
-constexpr std::size_t appendHeadroom = 2 * 4096;
 constexpr std::size_t monitoringUntimedLimit = 256 * 1024;
 constexpr std::size_t irrigationUntimedLimit = 128 * 1024;
 
@@ -106,8 +105,7 @@ HistoryStatus LittleFsHistory::append(HistoryKind kind, std::optional<core::UtcS
     if (esp_littlefs_info(partition, &capacity, &used) != ESP_OK) {
         return HistoryStatus::IoFailed;
     }
-    const auto budget = capacity - capacity / 5;
-    if (used > budget || budget - used < appendHeadroom + header.size() + row->size()) {
+    if (!historyAppendFits(capacity, used, header.size() + row->size())) {
         // 下次具备可信时间时重新检查过期文件。
         lastCleanup_.reset();
         return HistoryStatus::Capacity;
@@ -223,7 +221,7 @@ HistoryStatus LittleFsHistory::maintain(const core::SystemConfig& config, core::
     if (!mounted_) {
         return HistoryStatus::Unavailable;
     }
-    if (!today) {
+    if (!historyCleanupAllowed(today, {})) {
         return HistoryStatus::UntrustedTime;
     }
     if (lastCleanup_ && lastCleanup_->day == *today &&
@@ -233,16 +231,18 @@ HistoryStatus LittleFsHistory::maintain(const core::SystemConfig& config, core::
     }
 
     // 先检查两个目录。若现存日期比当前日期更新，保留两类历史，避免校时回拨误删。
-    bool futureFile = false;
+    std::optional<core::LocalDay> newest;
     const auto checkDate = [&](std::string_view name, std::size_t) {
         const auto day = historyFileDay(name);
-        futureFile = futureFile || (day && *day > *today);
+        if (day && (!newest || *day > *newest)) {
+            newest = day;
+        }
         return true;
     };
     if (!list(HistoryKind::Monitoring, checkDate) || !list(HistoryKind::Irrigation, checkDate)) {
         return HistoryStatus::IoFailed;
     }
-    if (futureFile) {
+    if (!historyCleanupAllowed(today, newest)) {
         return HistoryStatus::UntrustedTime;
     }
 

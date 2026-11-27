@@ -1,5 +1,7 @@
 #include "platform/esp32/storage/NvsStores.h"
 
+#include "platform/storage/SnapshotTransaction.h"
+
 #include <esp_log.h>
 #include <nvs.h>
 
@@ -14,43 +16,25 @@ namespace {
 using namespace application;
 constexpr char tag[] = "PlantHubNvs";
 constexpr char nameSpace[] = "planthub";
-constexpr std::uint8_t updating = 1;
-constexpr std::uint8_t committed = 0;
+using Kind = SnapshotKind;
+using Bank = SnapshotBank;
 
 struct Slot {
-    const char* key;
-    const char* guard;
+    const char* selector;
+    const char* bankA;
+    const char* bankB;
     std::size_t limit;
+
+    const char* key(Bank bank) const { return bank == Bank::A ? bankA : bankB; }
 };
 
-constexpr Slot configSlot{"config", "config_busy", maxConfigBytes};
-constexpr Slot runtimeSlot{"runtime", "runtime_busy", maxRuntimeBytes};
+// 保留原键以识别旧提交协议。0/1 是旧格式，不能作为新选择值解释。
+constexpr Slot configSlot{"config_busy", "config", "config_next", maxConfigBytes};
+constexpr Slot runtimeSlot{"runtime_busy", "runtime", "runtime_next", maxRuntimeBytes};
 std::mutex transactions;
+SnapshotTransaction snapshots;
 
-class Handle {
-public:
-    explicit Handle(nvs_open_mode_t mode) {
-        error = nvsInitResult;
-        if (error == ESP_OK) {
-            error = nvs_open_from_partition("nvs", nameSpace, mode, &value);
-        }
-    }
-
-    ~Handle() {
-        if (error == ESP_OK) {
-            nvs_close(value);
-        }
-    }
-
-    esp_err_t error;
-    nvs_handle_t value{};
-};
-
-struct Blob {
-    LoadStatus status;
-    bool untouched = false;
-    SnapshotBytes bytes{};
-};
+const Slot& slotFor(Kind kind) { return kind == Kind::Config ? configSlot : runtimeSlot; }
 
 bool report(esp_err_t error, const char* operation) {
     if (error != ESP_OK) {
@@ -60,6 +44,9 @@ bool report(esp_err_t error, const char* operation) {
 }
 
 LoadStatus readError(esp_err_t error) {
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        return LoadStatus::Missing;
+    }
     report(error, "read");
     switch (error) {
         case ESP_ERR_NVS_NEW_VERSION_FOUND: return LoadStatus::Incompatible;
@@ -69,97 +56,93 @@ LoadStatus readError(esp_err_t error) {
     }
 }
 
-Blob readBlob(const Slot& slot) {
-    const Handle handle(NVS_READONLY);
-    if (handle.error == ESP_ERR_NVS_NOT_FOUND) {
-        return {LoadStatus::Missing, true};
-    }
-    if (handle.error != ESP_OK) {
-        return {readError(handle.error)};
-    }
-
-    std::uint8_t guard = 0;
-    const auto guardResult = nvs_get_u8(handle.value, slot.guard, &guard);
-    if (guardResult == ESP_OK && guard == updating) {
-        ESP_LOGE(tag, "%s: interrupted update", slot.key);
-        return {LoadStatus::ReadFailed};
-    }
-    if (guardResult != ESP_OK && guardResult != ESP_ERR_NVS_NOT_FOUND) {
-        return {readError(guardResult)};
-    }
-    if (guardResult == ESP_OK && guard != committed) {
-        return {LoadStatus::Corrupt};
+class NvsStorage final : public SnapshotStorage {
+public:
+    explicit NvsStorage(nvs_open_mode_t mode) : error_(nvsInitResult) {
+        if (error_ == ESP_OK) {
+            error_ = nvs_open_from_partition("nvs", nameSpace, mode, &handle_);
+        }
     }
 
-    std::size_t length = 0;
-    const auto sizeResult = nvs_get_blob(handle.value, slot.key, nullptr, &length);
-    if (sizeResult == ESP_ERR_NVS_NOT_FOUND) {
-        return {LoadStatus::Missing, guardResult == ESP_ERR_NVS_NOT_FOUND};
-    }
-    if (sizeResult != ESP_OK) {
-        return {readError(sizeResult)};
-    }
-    if (guardResult != ESP_OK || !length || length > slot.limit) {
-        return {LoadStatus::Corrupt};
+    ~NvsStorage() override {
+        if (error_ == ESP_OK) {
+            nvs_close(handle_);
+        }
     }
 
-    SnapshotBytes bytes(length);
-    const auto result = nvs_get_blob(handle.value, slot.key, bytes.data(), &length);
-    if (result != ESP_OK) {
-        return {readError(result)};
-    }
-    if (length != bytes.size()) {
-        return {LoadStatus::Corrupt};
-    }
-    return {LoadStatus::Loaded, false, std::move(bytes)};
-}
-
-LoadResult<RuntimeSnapshot> readRuntime() {
-    const auto blob = readBlob(runtimeSlot);
-    if (blob.status != LoadStatus::Loaded) {
-        return {blob.status, {}};
-    }
-    return decodeRuntime(blob.bytes);
-}
-
-bool writeBlob(const Slot& slot, const SnapshotBytes& bytes) {
-    // 所有入口持有同一事务锁，读方不会在检查标志后读到写入中的新快照。
-    const Handle handle(NVS_READWRITE);
-    if (!report(handle.error, "open")) {
-        return false;
+    LoadResult<Bank> selection(Kind kind) override {
+        std::uint8_t raw = 0;
+        const auto result = error_ == ESP_OK ? nvs_get_u8(handle_, slotFor(kind).selector, &raw) : error_;
+        if (result != ESP_OK) {
+            return {readError(result), {}};
+        }
+        const auto bank = static_cast<Bank>(raw);
+        if (bank == Bank::A || bank == Bank::B || (kind == Kind::Runtime && bank == Bank::InitialSeed)) {
+            return {LoadStatus::Loaded, bank};
+        }
+        return {raw <= 1 ? LoadStatus::Incompatible : LoadStatus::Corrupt, {}};
     }
 
-    // REMOVE_FAILED 可能已写入新值。未知结果留守护标志，启动时禁止使用该槽的任一账本。
-    return report(nvs_set_u8(handle.value, slot.guard, updating), "mark updating") &&
-           report(nvs_commit(handle.value), "commit updating") &&
-           report(nvs_set_blob(handle.value, slot.key, bytes.data(), bytes.size()), slot.key) &&
-           report(nvs_commit(handle.value), "commit snapshot") &&
-           report(nvs_set_u8(handle.value, slot.guard, committed), "mark committed") &&
-           report(nvs_commit(handle.value), "commit confirmation");
-}
+    LoadResult<SnapshotBytes> read(Kind kind, Bank bank) override {
+        if (error_ != ESP_OK) {
+            return {readError(error_), {}};
+        }
+        const auto& slot = slotFor(kind);
+        const auto* key = slot.key(bank);
+        std::size_t length = 0;
+        const auto sizeResult = nvs_get_blob(handle_, key, nullptr, &length);
+        if (sizeResult != ESP_OK) {
+            return {readError(sizeResult), {}};
+        }
+        if (!length || length > slot.limit) {
+            return {LoadStatus::Corrupt, {}};
+        }
+
+        SnapshotBytes bytes(length);
+        const auto result = nvs_get_blob(handle_, key, bytes.data(), &length);
+        if (result != ESP_OK) {
+            return {readError(result), {}};
+        }
+        if (length != bytes.size()) {
+            return {LoadStatus::Corrupt, {}};
+        }
+        return {LoadStatus::Loaded, std::move(bytes)};
+    }
+
+    bool discard(Kind kind, Bank bank) override {
+        const auto result = nvs_erase_key(handle_, slotFor(kind).key(bank));
+        return result == ESP_ERR_NVS_NOT_FOUND ||
+               (report(result, "reclaim inactive snapshot") && report(nvs_commit(handle_), "commit reclaim"));
+    }
+
+    bool stage(Kind kind, Bank bank, const SnapshotBytes& bytes) override {
+        const auto* key = slotFor(kind).key(bank);
+        return report(nvs_set_blob(handle_, key, bytes.data(), bytes.size()), key) &&
+               report(nvs_commit(handle_), "commit candidate");
+    }
+
+    bool select(Kind kind, Bank bank) override {
+        return report(nvs_set_u8(handle_, slotFor(kind).selector, static_cast<std::uint8_t>(bank)), "select snapshot") &&
+               report(nvs_commit(handle_), "commit selection");
+    }
+
+private:
+    esp_err_t error_;
+    nvs_handle_t handle_{};
+};
 
 }  // namespace
 
 bool provisionNewStorage() {
     std::lock_guard<std::mutex> lock(transactions);
-    if (!readBlob(configSlot).untouched || !readBlob(runtimeSlot).untouched) {
-        return false;
-    }
-    RuntimeSnapshot seed;
-    seed.initializing = true;
-    const auto bytes = encodeRuntime(seed);
-    return bytes && writeBlob(runtimeSlot, *bytes);
+    NvsStorage storage(NVS_READWRITE);
+    return snapshots.provision(storage);
 }
 
 LoadResult<ConfigSnapshot> NvsConfigStore::load() {
     std::lock_guard<std::mutex> lock(transactions);
-    const auto blob = readBlob(configSlot);
-    LoadResult<ConfigSnapshot> result{blob.status, {}};
-    if (blob.status == LoadStatus::Loaded) {
-        result = decodeConfig(blob.bytes);
-    } else if (blob.status == LoadStatus::Missing && mayInitializeConfig(blob.untouched, readRuntime())) {
-        result.status = LoadStatus::FirstUse;
-    }
+    NvsStorage storage(NVS_READONLY);
+    auto result = snapshots.loadConfig(storage);
     writable_ = result.status == LoadStatus::Loaded || result.status == LoadStatus::FirstUse;
     return result;
 }
@@ -167,7 +150,11 @@ LoadResult<ConfigSnapshot> NvsConfigStore::load() {
 bool NvsConfigStore::save(const ConfigSnapshot& snapshot) {
     const auto bytes = encodeConfig(snapshot);
     std::lock_guard<std::mutex> lock(transactions);
-    return writable_ && bytes && writeBlob(configSlot, *bytes);
+    if (!writable_ || !bytes) {
+        return false;
+    }
+    NvsStorage storage(NVS_READWRITE);
+    return snapshots.save(storage, Kind::Config, *bytes);
 }
 
 NvsRuntimeStateStore::NvsRuntimeStateStore() {
@@ -191,7 +178,8 @@ NvsRuntimeStateStore::~NvsRuntimeStateStore() {
 
 LoadResult<RuntimeSnapshot> NvsRuntimeStateStore::load() {
     std::lock_guard<std::mutex> lock(transactions);
-    auto result = readRuntime();
+    NvsStorage storage(NVS_READONLY);
+    auto result = snapshots.loadRuntime(storage);
     writable_ = result.status == LoadStatus::Loaded;
     return result;
 }
@@ -212,7 +200,8 @@ void NvsRuntimeStateStore::work() {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         save_.write([](const SnapshotBytes& bytes) {
             std::lock_guard<std::mutex> lock(transactions);
-            return writeBlob(runtimeSlot, bytes);
+            NvsStorage storage(NVS_READWRITE);
+            return snapshots.save(storage, Kind::Runtime, bytes);
         });
         if (stopping_) {
             xSemaphoreGive(stopped_);

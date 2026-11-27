@@ -51,10 +51,4 @@ private:
     application::SaveCompletion completion_{};
 };
 
-// 仅显式初始化入口才能创建 initializing 快照。配置槽从未写入时可继续初始化。
-inline bool mayInitializeConfig(bool untouched, const application::LoadResult<application::RuntimeSnapshot>& runtime) {
-    return untouched && runtime.status == application::LoadStatus::Loaded &&
-           runtime.snapshot && runtime.snapshot->initializing;
-}
-
 }  // namespace planthub::platform

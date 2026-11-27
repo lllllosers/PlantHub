@@ -1,17 +1,70 @@
 #include <unity.h>
 
+#include <array>
 #include <cstdio>
 #include <limits>
 
 #include "../test_application/Simulation.h"
 #include "platform/storage/HistoryFormat.h"
 #include "platform/storage/RuntimeSave.h"
+#include "platform/storage/SnapshotTransaction.h"
 
 namespace {
 
 using namespace planthub::application;
 using namespace planthub::core;
 using namespace planthub::platform;
+using Kind = SnapshotKind;
+using Bank = SnapshotBank;
+
+// 模拟各持久步骤完成前后的可见数据。交易顺序和重启选择由正式代码决定。
+struct StorageImage : SnapshotStorage {
+    enum class Cut { None, BeforeCandidate, TornCandidate, CandidateCommitFailed, BeforeSelection, SelectionUnconfirmed };
+    struct Slot {
+        LoadResult<Bank> selected{LoadStatus::Missing, {}};
+        std::array<std::optional<SnapshotBytes>, 2> data;
+    };
+
+    Slot& slot(Kind kind) { return slots[kind == Kind::Config ? 0 : 1]; }
+    std::optional<SnapshotBytes>& payload(Kind kind, Bank bank) { return slot(kind).data[bank == Bank::A ? 0 : 1]; }
+
+    LoadResult<Bank> selection(Kind kind) override { return slot(kind).selected; }
+    LoadResult<SnapshotBytes> read(Kind kind, Bank bank) override {
+        const auto& bytes = payload(kind, bank);
+        return {bytes ? LoadStatus::Loaded : LoadStatus::Missing, bytes};
+    }
+    bool discard(Kind kind, Bank bank) override {
+        TEST_ASSERT_TRUE(slot(kind).selected.snapshot != bank);
+        payload(kind, bank).reset();
+        return true;
+    }
+    bool stage(Kind kind, Bank bank, const SnapshotBytes& bytes) override {
+        TEST_ASSERT_TRUE(slot(kind).selected.snapshot != bank);
+        if (cut == Cut::BeforeCandidate) {
+            return false;
+        }
+        auto& staged = payload(kind, bank);
+        staged = bytes;
+        if (cut == Cut::TornCandidate) {
+            staged->pop_back();
+        }
+        return cut != Cut::TornCandidate && cut != Cut::CandidateCommitFailed;
+    }
+    bool select(Kind kind, Bank bank) override {
+        if (cut == Cut::BeforeSelection) {
+            return false;
+        }
+        slot(kind).selected = {LoadStatus::Loaded, bank};
+        return cut != Cut::SelectionUnconfirmed;
+    }
+
+    std::array<Slot, 2> slots;
+    Cut cut = Cut::None;
+};
+
+using Cut = StorageImage::Cut;
+constexpr auto unselectedCandidateCuts = {Cut::BeforeCandidate, Cut::TornCandidate,
+                                          Cut::CandidateCommitFailed, Cut::BeforeSelection};
 
 ConfigSnapshot completeConfig(EntityId count) {
     const auto base = simulation::twoPlants();
@@ -246,42 +299,202 @@ void test_write_rejects_names_payload_and_receipts_beyond_capacity() {
     TEST_ASSERT_FALSE(encodeRuntime(runtime).has_value());
 }
 
-void test_first_use_requires_an_intact_initializing_seed_and_untouched_config() {
-    RuntimeSnapshot seed;
-    seed.initializing = true;
-    seed.critical.autoPaused = true;
-    const auto recovered = decodeRuntime(*encodeRuntime(seed));
-    TEST_ASSERT_TRUE(mayInitializeConfig(true, recovered));
-    TEST_ASSERT_FALSE(mayInitializeConfig(false, recovered));
-    seed.initializing = false;
-    TEST_ASSERT_FALSE(mayInitializeConfig(true, decodeRuntime(*encodeRuntime(seed))));
-    for (const auto status : {LoadStatus::FirstUse, LoadStatus::Missing, LoadStatus::Corrupt,
-                              LoadStatus::Incompatible, LoadStatus::ReadFailed}) {
-        TEST_ASSERT_FALSE(mayInitializeConfig(true, {status, {}}));
+void test_first_use_requires_explicit_authorization_and_a_readable_seed() {
+    StorageImage flash;
+    SnapshotTransaction tx;
+    TEST_ASSERT_TRUE(tx.loadConfig(flash).status == LoadStatus::Missing);
+    TEST_ASSERT_TRUE(tx.loadRuntime(flash).status == LoadStatus::Missing);
+    TEST_ASSERT_FALSE(tx.save(flash, Kind::Config, *encodeConfig({})));
+    TEST_ASSERT_FALSE(tx.save(flash, Kind::Runtime, *encodeRuntime({})));
+
+    flash.cut = Cut::BeforeSelection;
+    TEST_ASSERT_FALSE(tx.provision(flash));
+    SnapshotTransaction retry;
+    TEST_ASSERT_TRUE(retry.loadRuntime(flash).status == LoadStatus::Missing);
+    flash.cut = Cut::SelectionUnconfirmed;
+    TEST_ASSERT_FALSE(retry.provision(flash));
+    TEST_ASSERT_TRUE(retry.loadRuntime(flash).status == LoadStatus::ReadFailed);
+    SnapshotTransaction restart;
+    TEST_ASSERT_TRUE(restart.loadConfig(flash).status == LoadStatus::FirstUse);
+    const auto durableSeed = restart.loadRuntime(flash);
+    TEST_ASSERT_TRUE(durableSeed.status == LoadStatus::Loaded && durableSeed.snapshot->initializing);
+    TEST_ASSERT_FALSE(restart.provision(flash));
+
+    for (const auto status : {LoadStatus::Missing, LoadStatus::Incompatible, LoadStatus::Corrupt,
+                              LoadStatus::ReadFailed}) {
+        flash.slot(Kind::Runtime).selected = {status, {}};
+        TEST_ASSERT_TRUE(restart.loadConfig(flash).status == LoadStatus::Missing);
     }
+    flash.slot(Kind::Runtime).selected = {LoadStatus::Loaded, Bank::A};
+    flash.payload(Kind::Runtime, Bank::A) = SnapshotBytes{1, 2, 3};
+    TEST_ASSERT_TRUE(restart.loadConfig(flash).status == LoadStatus::Missing);
 }
 
 void test_authorized_seed_enters_application_initialization_but_operational_loss_does_not() {
+    StorageImage flash;
+    SnapshotTransaction tx;
+    TEST_ASSERT_TRUE(tx.provision(flash));
     simulation::Rig fresh;
-    RuntimeSnapshot seed;
-    seed.initializing = true;
-    fresh.runtime.stored = decodeRuntime(*encodeRuntime(seed));
-    TEST_ASSERT_TRUE(mayInitializeConfig(true, fresh.runtime.stored));
-    fresh.configs.stored = {LoadStatus::FirstUse, {}};
+    fresh.runtime.stored = tx.loadRuntime(flash);
+    fresh.configs.stored = tx.loadConfig(flash);
     fresh.tick(6);
     TEST_ASSERT_TRUE(fresh.irrigation().bootStatus() == BootStatus::Ready);
     TEST_ASSERT_EQUAL(1, fresh.configs.writes);
     TEST_ASSERT_FALSE(fresh.runtime.stored.snapshot->initializing);
 
-    simulation::Rig lostConfig;
-    lostConfig.runtime.stored = fresh.runtime.stored;
-    TEST_ASSERT_FALSE(mayInitializeConfig(true, lostConfig.runtime.stored));
-    lostConfig.configs.stored = {LoadStatus::Missing, {}};
-    lostConfig.tick(6);
-    TEST_ASSERT_TRUE(lostConfig.irrigation().bootStatus() == BootStatus::StorageUnavailable);
-    TEST_ASSERT_EQUAL(0, lostConfig.configs.writes);
-    TEST_ASSERT_EQUAL(0, lostConfig.runtime.writes);
-    TEST_ASSERT_TRUE(lostConfig.pump.permits.empty());
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Config, *encodeConfig(*fresh.configs.stored.snapshot)));
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Runtime, *encodeRuntime(*fresh.runtime.stored.snapshot)));
+    for (const auto missing : {Kind::Config, Kind::Runtime}) {
+        auto damaged = flash;
+        damaged.slot(missing).selected = {LoadStatus::Missing, {}};
+        SnapshotTransaction boot;
+        TEST_ASSERT_FALSE(boot.provision(damaged));
+        simulation::Rig unavailable;
+        unavailable.runtime.stored = boot.loadRuntime(damaged);
+        unavailable.configs.stored = boot.loadConfig(damaged);
+        unavailable.tick(6);
+        TEST_ASSERT_TRUE(unavailable.irrigation().bootStatus() == BootStatus::StorageUnavailable);
+        TEST_ASSERT_EQUAL(0, unavailable.configs.writes);
+        TEST_ASSERT_EQUAL(0, unavailable.runtime.writes);
+        TEST_ASSERT_TRUE(unavailable.pump.permits.empty());
+    }
+}
+
+void test_authorized_initialization_retries_each_interrupted_phase() {
+    const auto defaults = *encodeConfig({});
+    StorageImage flash;
+    SnapshotTransaction initial;
+    TEST_ASSERT_TRUE(initial.provision(flash));
+
+    for (const auto cut : unselectedCandidateCuts) {
+        SnapshotTransaction attempt;
+        flash.cut = cut;
+        TEST_ASSERT_TRUE(attempt.loadConfig(flash).status == LoadStatus::FirstUse);
+        TEST_ASSERT_FALSE(attempt.save(flash, Kind::Config, defaults));
+    }
+    SnapshotTransaction selectDefaults;
+    TEST_ASSERT_TRUE(selectDefaults.loadConfig(flash).status == LoadStatus::FirstUse);
+    flash.cut = Cut::SelectionUnconfirmed;
+    TEST_ASSERT_FALSE(selectDefaults.save(flash, Kind::Config, defaults));
+    TEST_ASSERT_TRUE(selectDefaults.loadConfig(flash).status == LoadStatus::ReadFailed);
+    TEST_ASSERT_FALSE(selectDefaults.save(flash, Kind::Runtime, *encodeRuntime({})));
+
+    auto preparing = RuntimeSnapshot{};
+    preparing.initializing = true;
+    preparing.critical.autoPaused = true;
+    flash.cut = Cut::None;
+    SnapshotTransaction pauseDuringInit;
+    TEST_ASSERT_TRUE(pauseDuringInit.loadConfig(flash).status == LoadStatus::Loaded);
+    TEST_ASSERT_TRUE(pauseDuringInit.loadRuntime(flash).snapshot->initializing);
+    TEST_ASSERT_TRUE(pauseDuringInit.save(flash, Kind::Runtime, *encodeRuntime(preparing)));
+
+    RuntimeSnapshot ready = preparing;
+    ready.initializing = false;
+    for (const auto cut : unselectedCandidateCuts) {
+        SnapshotTransaction attempt;
+        flash.cut = cut;
+        const auto recovered = attempt.loadRuntime(flash);
+        TEST_ASSERT_TRUE(recovered.snapshot->initializing && recovered.snapshot->critical.autoPaused);
+        TEST_ASSERT_TRUE(attempt.loadConfig(flash).status == LoadStatus::Loaded);
+        TEST_ASSERT_FALSE(attempt.save(flash, Kind::Runtime, *encodeRuntime(ready)));
+    }
+    flash.cut = Cut::SelectionUnconfirmed;
+    SnapshotTransaction finalize;
+    TEST_ASSERT_FALSE(finalize.save(flash, Kind::Runtime, *encodeRuntime(ready)));
+    TEST_ASSERT_TRUE(finalize.loadRuntime(flash).status == LoadStatus::ReadFailed);
+
+    SnapshotTransaction start;
+    const auto finished = start.loadRuntime(flash);
+    TEST_ASSERT_TRUE(finished.snapshot && !finished.snapshot->initializing && finished.snapshot->critical.autoPaused);
+    const auto currentBank = *flash.slot(Kind::Config).selected.snapshot;
+    flash.payload(Kind::Config, currentBank).reset();
+    TEST_ASSERT_TRUE(start.loadConfig(flash).status == LoadStatus::Missing);
+    TEST_ASSERT_FALSE(start.provision(flash));
+}
+
+void test_interrupted_runtime_settlement_restarts_from_the_same_confirmed_reservation() {
+    StorageImage flash;
+    SnapshotTransaction initial;
+    TEST_ASSERT_TRUE(initial.provision(flash));
+    TEST_ASSERT_TRUE(initial.save(flash, Kind::Config, *encodeConfig({})));
+    TEST_ASSERT_TRUE(initial.save(flash, Kind::Config, *encodeConfig(completeConfig(2))));
+    const auto reserved = *encodeRuntime(typicalRuntime());
+    TEST_ASSERT_TRUE(initial.save(flash, Kind::Runtime, reserved));
+
+    std::optional<SnapshotBytes> settlement;
+    for (const auto cut : unselectedCandidateCuts) {
+        SnapshotTransaction boot;
+        const auto loaded = boot.loadRuntime(flash);
+        TEST_ASSERT_TRUE(loaded.snapshot && loaded.snapshot->critical.pending.has_value());
+        verifyBytes(reserved, *encodeRuntime(*loaded.snapshot));
+        simulation::Rig application;
+        application.configs.stored = boot.loadConfig(flash);
+        application.runtime.stored = loaded;
+        application.tick(7);
+        TEST_ASSERT_TRUE(application.pump.permits.empty());
+        const auto& recovered = application.runtime.stored.snapshot->critical;
+        TEST_ASSERT_FALSE(recovered.pending.has_value());
+        TEST_ASSERT_EQUAL_UINT(52, recovered.usage[1].usedMl);
+        TEST_ASSERT_EQUAL_UINT64(highExecution, recovered.lastExecutionId);
+        TEST_ASSERT_TRUE(recovered.fault == Fault::UnknownDelivery && recovered.autoPaused);
+        settlement = encodeRuntime(*application.runtime.stored.snapshot);
+        TEST_ASSERT_TRUE(settlement.has_value());
+
+        RuntimeSave handoff;
+        TEST_ASSERT_TRUE(handoff.submit(highExecution, *application.runtime.stored.snapshot, true));
+        flash.cut = cut;
+        handoff.write([&](const auto& bytes) { return boot.save(flash, Kind::Runtime, bytes); });
+        const auto completed = handoff.poll();
+        TEST_ASSERT_TRUE(completed && !completed->reliable);
+        TEST_ASSERT_EQUAL_UINT64(highExecution, completed->id);
+    }
+
+    SnapshotTransaction complete;
+    flash.cut = Cut::None;
+    TEST_ASSERT_TRUE(complete.save(flash, Kind::Runtime, *settlement));
+    SnapshotTransaction restart;
+    simulation::Rig application;
+    application.configs.stored = restart.loadConfig(flash);
+    application.runtime.stored = restart.loadRuntime(flash);
+    application.tick(7);
+    TEST_ASSERT_EQUAL(0, application.runtime.writes);
+    TEST_ASSERT_TRUE(application.history.irrigation.empty());
+    TEST_ASSERT_TRUE(application.pump.permits.empty());
+    TEST_ASSERT_EQUAL_UINT(52, application.runtime.stored.snapshot->critical.usage[1].usedMl);
+}
+
+void test_unconfirmed_selection_blocks_same_boot_writes_and_never_falls_back_on_loss() {
+    StorageImage flash;
+    SnapshotTransaction tx;
+    TEST_ASSERT_TRUE(tx.provision(flash));
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Config, *encodeConfig({})));
+    RuntimeSnapshot locked;
+    locked.critical.fault = Fault::Device;
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Runtime, *encodeRuntime(locked)));
+
+    RuntimeSnapshot candidate;
+    flash.cut = Cut::BeforeSelection;
+    TEST_ASSERT_FALSE(tx.save(flash, Kind::Runtime, *encodeRuntime(candidate)));
+    SnapshotTransaction stillLocked;
+    TEST_ASSERT_TRUE(stillLocked.loadRuntime(flash).snapshot->critical.fault == Fault::Device);
+    flash.cut = Cut::SelectionUnconfirmed;
+    TEST_ASSERT_FALSE(stillLocked.save(flash, Kind::Runtime, *encodeRuntime(candidate)));
+    TEST_ASSERT_TRUE(stillLocked.loadRuntime(flash).status == LoadStatus::ReadFailed);
+    TEST_ASSERT_FALSE(stillLocked.save(flash, Kind::Config, *encodeConfig(completeConfig(2))));
+    TEST_ASSERT_FALSE(stillLocked.save(flash, Kind::Runtime, *encodeRuntime(locked)));
+
+    SnapshotTransaction restart;
+    TEST_ASSERT_TRUE(restart.loadRuntime(flash).snapshot->critical.fault == Fault::None);
+    const auto selected = *flash.slot(Kind::Runtime).selected.snapshot;
+    const auto inactive = selected == Bank::A ? Bank::B : Bank::A;
+    TEST_ASSERT_TRUE(flash.payload(Kind::Runtime, inactive).has_value());
+    flash.payload(Kind::Runtime, selected)->back() ^= 1;
+    TEST_ASSERT_TRUE(restart.loadRuntime(flash).status == LoadStatus::Corrupt);
+    flash.payload(Kind::Runtime, selected).reset();
+    TEST_ASSERT_TRUE(restart.loadRuntime(flash).status == LoadStatus::Missing);
+    flash.slot(Kind::Runtime).selected = {LoadStatus::Incompatible, {}};
+    TEST_ASSERT_TRUE(restart.loadRuntime(flash).status == LoadStatus::Incompatible);
+    TEST_ASSERT_FALSE(restart.provision(flash));
 }
 
 void test_one_save_owns_bytes_until_its_original_completion_is_taken() {
@@ -369,14 +582,48 @@ void test_cleanup_clock_rejects_absent_time_rollback_and_discontinuous_jumps() {
     constexpr UtcSeconds base = 86400;
     TEST_ASSERT_FALSE(clock.observe({1, {}}).has_value());
     TEST_ASSERT_FALSE(clock.observe({10, base}).has_value());
-    TEST_ASSERT_FALSE(clock.observe({60'009, base + 59}).has_value());
-    TEST_ASSERT_EQUAL_INT64(1, *clock.observe({60'010, base + 60}));
-    TEST_ASSERT_FALSE(clock.observe({61'010, base - 1}).has_value());
-    TEST_ASSERT_FALSE(clock.observe({62'010, base + 62}).has_value());
-    TEST_ASSERT_FALSE(clock.observe({63'010, base + 3 * 86400}).has_value());
-    TEST_ASSERT_EQUAL_INT64(4, *clock.observe({123'010, base + 3 * 86400 + 60}));
-    TEST_ASSERT_FALSE(clock.observe({120'000, base + 3 * 86400 + 60}).has_value());
-    TEST_ASSERT_FALSE(clock.observe({124'010, {}}).has_value());
+    TEST_ASSERT_FALSE(clock.observe({60'010, base + 60}).has_value());
+    TEST_ASSERT_TRUE(clock.confirmUtc({60'010, base + 60}));
+    TEST_ASSERT_FALSE(clock.observe({120'009, base + 119}).has_value());
+    TEST_ASSERT_EQUAL_INT64(1, *clock.observe({120'010, base + 120}));
+
+    constexpr auto wrongDate = base + 91 * 86400;
+    TEST_ASSERT_FALSE(clock.observe({121'010, wrongDate}).has_value());
+    TEST_ASSERT_FALSE(clock.observe({182'010, wrongDate + 61}).has_value());
+    TEST_ASSERT_FALSE(clock.observe({243'010, wrongDate + 122}).has_value());
+    TEST_ASSERT_FALSE(clock.observe({244'010, base + 244}).has_value());
+    TEST_ASSERT_FALSE(clock.confirmUtc({243'010, base + 243}));
+    TEST_ASSERT_TRUE(clock.confirmUtc({244'010, base + 244}));
+    TEST_ASSERT_FALSE(clock.observe({304'009, base + 303}).has_value());
+    TEST_ASSERT_EQUAL_INT64(1, *clock.observe({304'010, base + 304}));
+
+    TEST_ASSERT_FALSE(clock.observe({305'010, base - 1}).has_value());
+    TEST_ASSERT_FALSE(clock.confirmUtc({305'010, base - 1}));
+    TEST_ASSERT_FALSE(clock.observe({366'010, base + 366}).has_value());
+    TEST_ASSERT_TRUE(clock.confirmUtc({366'010, base + 366}));
+    TEST_ASSERT_FALSE(clock.observe({365'010, base + 365}).has_value());
+    TEST_ASSERT_FALSE(clock.observe({367'010, {}}).has_value());
+}
+
+void test_capacity_pressure_cannot_bypass_clock_and_future_file_protection() {
+    constexpr UtcSeconds base = 86400;
+    HistoryClock clock;
+    TEST_ASSERT_TRUE(clock.confirmUtc({0, base}));
+    const auto today = clock.observe({60'000, base + 60});
+    TEST_ASSERT_TRUE(historyCleanupAllowed(today, 1));
+    TEST_ASSERT_FALSE(historyCleanupAllowed(today, 2));
+
+    TEST_ASSERT_TRUE(historyAppendFits(100'000, 70'000, 100));
+    TEST_ASSERT_FALSE(historyAppendFits(100'000, 75'000, 100));
+    const auto suspect = clock.observe({61'000, base + 91 * 86400});
+    TEST_ASSERT_FALSE(historyCleanupAllowed(suspect, 1));
+    TEST_ASSERT_FALSE(historyCleanupAllowed(suspect, {}));
+    TEST_ASSERT_FALSE(historyAppendFits(100'000, 75'000, 100));
+
+    TEST_ASSERT_TRUE(clock.confirmUtc({62'000, base + 62}));
+    const auto reconfirmed = clock.observe({122'000, base + 122});
+    TEST_ASSERT_TRUE(historyCleanupAllowed(reconfirmed, 1));
+    TEST_ASSERT_FALSE(historyCleanupAllowed(reconfirmed, 2));
 }
 
 void test_capacity_fixtures_measure_formal_encoding() {
@@ -414,6 +661,27 @@ void test_capacity_fixtures_measure_formal_encoding() {
         encodeRuntime(grouped)->size() - encodeRuntime(withoutReceipts)->size(), maxBytes->size());
     TEST_MESSAGE(report);
     TEST_ASSERT_TRUE(maxBytes->size() < maxRuntimeBytes);
+
+    const auto expanded = *encodeConfig(completeConfig(12));
+    StorageImage flash;
+    SnapshotTransaction tx;
+    TEST_ASSERT_TRUE(tx.provision(flash));
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Config, *encodeConfig({})));
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Runtime, *maxBytes));
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Config, expanded));
+    const auto payloadBytes = [&] {
+        std::size_t bytes = 0;
+        for (const auto& slot : flash.slots) {
+            for (const auto& data : slot.data) {
+                bytes += data ? data->size() : 0;
+            }
+        }
+        return bytes;
+    };
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Config, expanded));
+    TEST_ASSERT_EQUAL_UINT(2 * expanded.size() + maxBytes->size(), payloadBytes());
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Runtime, *maxBytes));
+    TEST_ASSERT_EQUAL_UINT(expanded.size() + 2 * maxBytes->size(), payloadBytes());
 }
 
 }  // namespace
@@ -428,13 +696,17 @@ int main() {
     RUN_TEST(test_eight_group_receipts_and_retention_preserve_order_and_time_precision);
     RUN_TEST(test_bad_snapshot_envelopes_and_invalid_format);
     RUN_TEST(test_write_rejects_names_payload_and_receipts_beyond_capacity);
-    RUN_TEST(test_first_use_requires_an_intact_initializing_seed_and_untouched_config);
+    RUN_TEST(test_first_use_requires_explicit_authorization_and_a_readable_seed);
     RUN_TEST(test_authorized_seed_enters_application_initialization_but_operational_loss_does_not);
+    RUN_TEST(test_authorized_initialization_retries_each_interrupted_phase);
+    RUN_TEST(test_interrupted_runtime_settlement_restarts_from_the_same_confirmed_reservation);
+    RUN_TEST(test_unconfirmed_selection_blocks_same_boot_writes_and_never_falls_back_on_loss);
     RUN_TEST(test_one_save_owns_bytes_until_its_original_completion_is_taken);
     RUN_TEST(test_write_failure_and_unavailable_worker_complete_with_failure);
     RUN_TEST(test_history_uses_original_sample_time_and_distinguishes_zero_from_missing);
     RUN_TEST(test_history_filename_and_full_day_retention_boundaries);
     RUN_TEST(test_cleanup_clock_rejects_absent_time_rollback_and_discontinuous_jumps);
+    RUN_TEST(test_capacity_pressure_cannot_bypass_clock_and_future_file_protection);
     RUN_TEST(test_capacity_fixtures_measure_formal_encoding);
     return UNITY_END();
 }
