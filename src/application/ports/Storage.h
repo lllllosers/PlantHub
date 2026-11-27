@@ -54,7 +54,7 @@ public:
     virtual ~RuntimeStateStore() = default;
     virtual LoadResult<RuntimeSnapshot> load() = 0;
     // 提交与轮询均须立即返回。复制快照并报告本启动周期内的完成 ID。
-    // 失败保留最后可靠的完整快照。
+    // 一次只提交一个未确认保存。失败不得确认新状态，结果不确定时禁止恢复未经确认的账本。
     virtual void startSave(core::SaveId id, const RuntimeSnapshot& snapshot) = 0;
     virtual std::optional<SaveCompletion> pollSave() = 0;
 };

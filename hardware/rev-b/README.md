@@ -23,7 +23,7 @@
 
 [partitions.csv](../../partitions.csv) 定义实际布局。引导程序和分区表位于首个 APP 之前。NVS 独立分配 20 KiB，OTA 元数据沿用 Arduino 引导镜像约定，两个 4 MiB APP 分区为后续 OTA 预留。Arduino 预编译 SDK 启用了 Flash 崩溃转储，沿用 Flash 末尾 64 KiB 系统分区。剩余数据区用于 LittleFS 历史。
 
-LittleFS 使用 Arduino 默认标签 `spiffs` 和兼容子类型 `data,spiffs`，PlatformIO 文件系统类型指定为 `littlefs`。未来挂载使用 `formatOnFail=false`，故障处理见[产品规范](../../docs/PRODUCT_SPEC.md#时间与历史)。M2 实测文件系统挂载和容量，并核对配置体积、NVS 使用量、配置更新余量及多盆扩展需求。
+LittleFS 使用标签 `spiffs` 和兼容子类型 `data,spiffs`，PlatformIO 文件系统类型指定为 `littlefs`。M2-A 关闭挂载失败后自动格式化，建立新文件系统须取得授权。M2 实测文件系统挂载及容量，并核对 NVS 使用量、反复更新余量和多盆扩展需求。见[存储与发布](../../docs/ARCHITECTURE.md#存储与发布)。
 
 ## 图纸索引
 

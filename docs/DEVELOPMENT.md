@@ -32,15 +32,15 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 & $plantHubPio test -e native
 ```
 
-- `planthub_rev_b` 编译 `src/` 中的固件源码。当前 `main.cpp` 只完成 Arduino 入口及空闲等待，链接器可移除未被引用的 Core 和 Application 实现。此时的 Flash 和 RAM 数据用于构建基线，实际设备装配后的占用由后续阶段测定。嵌入式测试随实物验证需求添加。
-- `native` 编译正式 `src/core/` 与 `src/application/`，运行 `test/native/` 下的 Unity 测试。`test_application/` 以模拟时钟、设备和存储验证启动确认、停止撤销、在途写入和两盆植物闭环。模拟代码仅参与主机测试。真实跨线程停止、泵驱动有效电平和硬件限时、NVS 掉电一致性及实际存储异常由 M2 验证。
+- `planthub_rev_b` 编译 `src/` 中的固件源码，包括 ESP32 专用的 NVS、FreeRTOS 和 LittleFS 适配。当前 `main.cpp` 只完成 Arduino 入口及空闲等待，链接器可移除未被引用的 Core、Application 和 Platform 实现。Flash 和 RAM 数据用于最小入口的构建基线，实际设备装配后的占用由后续阶段测定。嵌入式测试随实物验证需求添加。
+- `native` 编译正式 `src/core/`、`src/application/` 和可移植的 `src/platform/storage/`，运行 `test/native/` 下的 Unity 测试。`test_application/` 以模拟时钟、设备和存储验证两盆植物闭环及安全门控。`test_storage/` 验证正式编码、容量样本、单槽确认和历史格式及时间保护。NVS、LittleFS、FreeRTOS 调度、掉电保护与实物行为仍需上板验证。
 - 两个环境都通过编译期断言核验 C++17。固件使用 `-std=gnu++17`，以支持 ESP-IDF 头文件的 `typeof` 和 FreeRTOS 的可变参数宏扩展。Native 使用 `-std=c++17` 验证可移植源码。固件构建须检查 APP 限额、Flash/RAM 和警告，使用框架分区工具核对 [分区文件](../partitions.csv) 及生成的表。主机测试须检查编译器、测试计数及实际编译的源码。
 - 工具链迁移验收先执行 `& $plantHubPio run -e planthub_rev_b -e native -t clean` 清理两项构建产物，再运行上面的构建和测试，核对实际编译命令。保留 `.pio/libdeps/` 中的项目库缓存。
 - 硬件候选配置及实物验收范围见 [Rev B 硬件基线](../hardware/rev-b/README.md)。烧录和实物试验按其中的授权约束执行。
 
 ## Git 与版本
 
-`main` 为长期主分支，按阶段开设短期英文分支。M1-A、M1-B 和 M1-C 共用 `feat/m1-core-business`。阶段验收后，经项目负责人授权合并及清理分支。提交说明使用简体中文，阶段进度记入 [ROADMAP.md](ROADMAP.md)，版本变更记入 [CHANGELOG.md](../CHANGELOG.md)。硬件与软件各自管理版本，正式软件 Tag 使用语义化版本。普通阶段提交无需 Tag。禁止擅自改写历史、删除正式发布记录或清理用户未提交工作。
+`main` 为长期主分支，按阶段开设短期英文分支。M2-A、M2-B 和 M2-C 共用 `feat/m2-device-platform`。阶段验收后，经项目负责人授权合并及清理分支。提交说明使用简体中文，阶段进度记入 [ROADMAP.md](ROADMAP.md)，版本变更记入 [CHANGELOG.md](../CHANGELOG.md)。硬件与软件各自管理版本，正式软件 Tag 使用语义化版本。普通阶段提交无需 Tag。禁止擅自改写历史、删除正式发布记录或清理用户未提交工作。
 
 提交前运行 `git diff --check`、`git diff --cached --check`、`git status`、`git log -1 --oneline` 和 `git branch -a`。只暂存任务范围内的文件，并检查暂存清单、差异和最终提交内容。公开仓库严禁提交 Wi-Fi 密码、设备密码、Token、私钥或真实个人网络配置。
 
