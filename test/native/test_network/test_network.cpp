@@ -77,7 +77,7 @@ void test_utc_starts_empty_and_preserves_the_confirmed_timeline_during_no_reply(
     UtcClock clock;
     TEST_ASSERT_FALSE(clock.sample(1).utc.has_value());
     TEST_ASSERT_TRUE(clock.status(1).trust == UtcTrust::Unsynchronized);
-    clock.noReply();
+    clock.recordAttemptFailure(SyncOutcome::TimedOut);
     TEST_ASSERT_FALSE(clock.sample(1'000).utc.has_value());
     TEST_ASSERT_FALSE(clock.takeConfirmation(1'000).has_value());
 
@@ -90,12 +90,12 @@ void test_utc_starts_empty_and_preserves_the_confirmed_timeline_during_no_reply(
     TEST_ASSERT_TRUE(clock.status(61'000).continuous);
     TEST_ASSERT_EQUAL_UINT64(1'000, clock.status(61'000).lastSuccess->monotonicMs);
 
-    clock.noReply();
+    clock.recordAttemptFailure(SyncOutcome::TimedOut);
     const auto later = clock.sample(3'601'000);
     TEST_ASSERT_EQUAL_UINT64(3'601'000, later.monotonicMs);
     TEST_ASSERT_EQUAL_INT64(epoch / 1'000 + 3'600, *later.utc);
     TEST_ASSERT_TRUE(clock.status(later.monotonicMs).trust == UtcTrust::Confirmed);
-    TEST_ASSERT_TRUE(clock.status(later.monotonicMs).lastAttempt == SyncOutcome::NoReply);
+    TEST_ASSERT_TRUE(clock.status(later.monotonicMs).lastAttempt == SyncOutcome::TimedOut);
     TEST_ASSERT_FALSE(clock.takeConfirmation(later.monotonicMs).has_value());
 
     UtcClock reboot;
@@ -184,7 +184,7 @@ void test_core_keeps_its_date_fence_and_requires_durable_reservation_offline() {
     TEST_ASSERT_TRUE(date && engine.finishSave(date->id, true));
     const auto quotaDay = engine.state().date->day;
 
-    time.noReply();
+    time.recordAttemptFailure(SyncOutcome::TimedOut);
     engine.observeTime(config, time.sample(3'100));
     TEST_ASSERT_TRUE(static_cast<bool>(engine.accept(config, request)));
     TEST_ASSERT_FALSE(engine.issueStart(config).has_value());
@@ -230,8 +230,8 @@ void test_ntp_validates_receive_window_and_decodes_both_eras() {
     TEST_ASSERT_TRUE(request.receive(42, 123, 20'099, packet, packet.size(), observation) == NtpReply::Accepted);
     TEST_ASSERT_EQUAL_INT64(afterEra, observation.utcMs);
     TEST_ASSERT_EQUAL_UINT64(20'099, observation.monotonicMs);
-    TEST_ASSERT_TRUE(request.receive(42, 123, 20'100, packet, packet.size(), observation) == NtpReply::Rejected);
-    TEST_ASSERT_TRUE(request.receive(42, 123, 20'101, packet, packet.size(), observation) == NtpReply::Rejected);
+    TEST_ASSERT_TRUE(request.receive(42, 123, 20'100, packet, packet.size(), observation) == NtpReply::Late);
+    TEST_ASSERT_TRUE(request.receive(42, 123, 20'101, packet, packet.size(), observation) == NtpReply::Late);
     const auto older = replyFor(request, epoch);
     TEST_ASSERT_TRUE(request.receive(42, 123, 300, older, older.size(), observation) == NtpReply::Accepted);
     TEST_ASSERT_EQUAL_INT64(epoch, observation.utcMs);
@@ -405,6 +405,269 @@ void test_provisioning_window_rejects_replays_and_latches_required_close() {
     TEST_ASSERT_TRUE(window.shouldClose(606'107, false));
 }
 
+void test_station_submission_gates_radio_and_flash_even_if_expired_ap_can_close() {
+    ProvisioningWindow window;
+    window.open(7, 100);
+    int radioStops = 0;
+    int writes = 0;
+    const auto apply = [&] {
+        ++radioStops;
+        ++writes;
+        return StationConfigResult::Applied;
+    };
+    TEST_ASSERT_TRUE(window.submitStation(7, 600'099, apply) == StationConfigResult::Applied);
+    TEST_ASSERT_TRUE(window.submitStation(7, 600'100, apply) == StationConfigResult::Unauthorized);
+    TEST_ASSERT_TRUE(window.submitStation(7, 600'101, apply) == StationConfigResult::Unauthorized);
+    TEST_ASSERT_TRUE(window.submitStation(8, 600'099, apply) == StationConfigResult::Unauthorized);
+    TEST_ASSERT_TRUE(window.submitStation(0, 600'099, apply) == StationConfigResult::Unauthorized);
+    TEST_ASSERT_EQUAL_INT(1, radioStops);
+    TEST_ASSERT_EQUAL_INT(1, writes);
+
+    int closeAttempts = 0;
+    TEST_ASSERT_TRUE(window.closeRadio(false, [] { return true; }, [&] {
+        ++closeAttempts;
+        return false;
+    }) == ProvisioningClose::Failed);
+    TEST_ASSERT_TRUE(window.submitStation(7, 600'102, apply) == StationConfigResult::Unauthorized);
+    TEST_ASSERT_TRUE(window.closeRadio(true, [] { return true; }, [&] {
+        ++closeAttempts;
+        return false;
+    }) == ProvisioningClose::StationKept);
+    window.closed();
+    TEST_ASSERT_EQUAL_INT(1, closeAttempts);
+    TEST_ASSERT_TRUE(window.submitStation(7, 600'103, apply) == StationConfigResult::Unauthorized);
+    window.open(8, 600'104);
+    TEST_ASSERT_TRUE(window.submitStation(7, 600'105, apply) == StationConfigResult::Unauthorized);
+    TEST_ASSERT_TRUE(window.submitStation(8, 1'200'103, [&] {
+        ++radioStops;
+        return window.submitStation(8, 1'200'104, [&] {
+            ++writes;
+            return StationConfigResult::Applied;
+        });
+    }) == StationConfigResult::Unauthorized);
+    window.requestClose();
+    TEST_ASSERT_TRUE(window.submitStation(8, 1'200'105, apply) == StationConfigResult::Unauthorized);
+    TEST_ASSERT_EQUAL_INT(2, radioStops);
+    TEST_ASSERT_EQUAL_INT(1, writes);
+    TEST_ASSERT_TRUE(window.submitStation(std::nullopt, 1'200'105, apply) == StationConfigResult::Applied);
+    TEST_ASSERT_EQUAL_INT(3, radioStops);
+    TEST_ASSERT_EQUAL_INT(2, writes);
+}
+
+void test_sta_recovery_rebuilds_only_after_drain_and_requires_new_start_confirmation() {
+    for (const bool missingStop : {false, true}) {
+        StationLink link;
+        StationRecovery recovery;
+        link.starting();
+        if (missingStop) {
+            link.started();
+            link.connect();
+            link.address(1, true);
+            link.stopping();
+        }
+        TEST_ASSERT_TRUE(link.waiting());
+        TEST_ASSERT_FALSE(StationRecovery::overdue(2'099, 100));
+        TEST_ASSERT_TRUE(StationRecovery::overdue(2'100, 100));
+        link.isolate();
+        recovery.begin(2'100);
+        unsigned fence = 0;
+        unsigned delivered = 0;
+        unsigned rebuilds = 0;
+        const auto service = [&](MonotonicMs now) {
+            recovery.service(now, [&] {
+                link.isolate();
+                ++fence;
+                return true;
+            }, [&] { return fence == delivered; }, [&] {
+                ++rebuilds;
+                link.starting();
+                return true;
+            }, [&] { return link.ready(); });
+        };
+        service(2'100);
+        link.started();
+        link.stopped();
+        link.address(2'101, true);
+        service(2'101);
+        TEST_ASSERT_FALSE(link.ready());
+        TEST_ASSERT_FALSE(link.addressAt().has_value());
+        TEST_ASSERT_EQUAL_UINT(0, rebuilds);
+        service(4'100);  // 旧队列边界未送达。
+        service(6'100);
+        delivered = 1;
+        service(6'101);
+        TEST_ASSERT_EQUAL_UINT(0, rebuilds);
+        delivered = 2;
+        service(6'102);
+        TEST_ASSERT_EQUAL_UINT(1, rebuilds);
+        service(6'103);
+        TEST_ASSERT_TRUE(recovery.active());
+        link.address(6'104, true);
+        TEST_ASSERT_FALSE(link.addressAt().has_value());
+        service(8'102);  // 重建后新的 STA_START 仍未送达。
+        link.started();
+        service(10'101);
+        TEST_ASSERT_TRUE(recovery.active());
+        TEST_ASSERT_EQUAL_UINT(1, rebuilds);
+        service(10'102);
+        delivered = 3;
+        service(10'103);
+        TEST_ASSERT_EQUAL_UINT(2, rebuilds);
+        link.started();
+        service(10'104);
+        TEST_ASSERT_FALSE(recovery.active());
+        StationRetry retry;
+        retry.reset(true, 10'104);
+        TEST_ASSERT_TRUE(link.poll(retry, 10'104, false) == StationAction::Connect);
+        link.connect();
+        link.address(10'105, true);
+        TEST_ASSERT_TRUE(link.poll(retry, 10'105, false) == StationAction::None);
+        TEST_ASSERT_TRUE(retry.state() == StationState::Online);
+    }
+}
+
+void test_sta_recovery_limits_failures_and_expired_ap_can_request_full_stop() {
+    StationRecovery recovery;
+    unsigned attempts = 0;
+    const auto service = [&](MonotonicMs now) {
+        recovery.service(now, [&] {
+            ++attempts;
+            return false;
+        }, [] { return false; }, [] { return false; }, [] { return false; });
+    };
+    recovery.begin(100);
+    service(100);
+    service(2'099);
+    service(2'100);
+    service(4'099);
+    service(4'100);
+    service(100'000);
+    TEST_ASSERT_TRUE(recovery.faulted());
+    TEST_ASSERT_EQUAL_UINT(3, attempts);
+    recovery.begin(100'000);  // 同 begin() 的显式恢复入口。
+    service(100'000);
+    TEST_ASSERT_FALSE(recovery.faulted());
+    TEST_ASSERT_EQUAL_UINT(4, attempts);
+    recovery.begin(200'000, true);  // AP 关闭已尝试停机一次并失败。
+    service(201'999);
+    TEST_ASSERT_EQUAL_UINT(4, attempts);
+    service(202'000);
+    service(204'000);
+    TEST_ASSERT_TRUE(recovery.faulted());
+    TEST_ASSERT_EQUAL_UINT(6, attempts);
+
+    for (const bool stopping : {false, true}) {
+        StationLink link;
+        link.starting();
+        if (stopping) {
+            link.stopping();
+        }
+        ProvisioningWindow window;
+        window.open(1, 100);
+        TEST_ASSERT_TRUE(window.shouldClose(600'100, false));
+        unsigned changes = 0;
+        unsigned stops = 0;
+        const auto result = window.closeRadio(!link.waiting(), [&] {
+            ++changes;
+            return true;
+        }, [&] {
+            ++stops;
+            link.isolate();
+            return true;
+        });
+        TEST_ASSERT_TRUE(result == ProvisioningClose::RadioStopped);
+        TEST_ASSERT_EQUAL_UINT(0, changes);
+        TEST_ASSERT_EQUAL_UINT(1, stops);
+        TEST_ASSERT_FALSE(window.usable(600'100));
+        link.started();
+        TEST_ASSERT_FALSE(link.ready());
+    }
+}
+
+void test_sta_deadline_uses_locked_dhcp_fact_after_earlier_empty_live_read() {
+    for (const MonotonicMs addressAt : {20'099, 20'100, 20'101}) {
+        StationRetry retry;
+        StationLink link;
+        link.starting();
+        link.started();
+        retry.reset(true, 100);
+        TEST_ASSERT_TRUE(link.poll(retry, 100, false) == StationAction::Connect);
+        link.connect();
+        const bool earlierLiveRead = link.addressAt().has_value();
+        TEST_ASSERT_FALSE(earlierLiveRead);
+        link.address(addressAt, true);
+        const auto action = link.poll(retry, 20'105, earlierLiveRead);
+        if (addressAt < 20'100) {
+            TEST_ASSERT_TRUE(action == StationAction::None);
+            TEST_ASSERT_TRUE(retry.state() == StationState::Online);
+        } else {
+            TEST_ASSERT_TRUE(action == StationAction::Disconnect);
+            TEST_ASSERT_TRUE(retry.issue() == StationIssue::AddressTimeout);
+        }
+    }
+}
+
+void test_ntp_late_packets_leave_timeout_and_send_failure_preserves_confirmed_time() {
+    const NtpRequest request{42, 1, 100, 101};
+    const auto packet = replyFor(request, epoch);
+    NtpExchange exchange{1, 100, {}, false, false};
+    NtpObservation observation{};
+    for (const MonotonicMs arrived : {20'100, 20'101}) {
+        const auto result = request.receive(42, 123, arrived, packet, packet.size(), observation);
+        TEST_ASSERT_FALSE(exchange.record(1, result, observation));
+        TEST_ASSERT_TRUE(exchange.finished(arrived));
+        TEST_ASSERT_TRUE(exchange.failureOutcome() == SyncOutcome::TimedOut);
+    }
+    auto bad = packet;
+    bad[1] = 0;
+    const auto rejected = request.receive(42, 123, 20'099, bad, bad.size(), observation);
+    TEST_ASSERT_FALSE(exchange.record(1, rejected, observation));
+    TEST_ASSERT_TRUE(exchange.failureOutcome() == SyncOutcome::Rejected);
+    exchange = {2, 30'100, {}, false, false};
+    exchange.sendFailed(2);
+    TEST_ASSERT_FALSE(exchange.record(1, rejected, observation));
+    TEST_ASSERT_TRUE(exchange.finished(30'101));
+    TEST_ASSERT_TRUE(exchange.failureOutcome() == SyncOutcome::Failed);
+    UtcClock clock;
+    TEST_ASSERT_TRUE(clock.acceptNtp(100, {100, epoch}));
+    TEST_ASSERT_TRUE(clock.takeConfirmation(100).has_value());
+    clock.recordAttemptFailure(exchange.failureOutcome());
+    const auto status = clock.status(30'101);
+    TEST_ASSERT_TRUE(status.trust == UtcTrust::Confirmed);
+    TEST_ASSERT_TRUE(status.lastAttempt == SyncOutcome::Failed);
+    TEST_ASSERT_EQUAL_UINT64(100, status.lastSuccess->monotonicMs);
+    TEST_ASSERT_FALSE(clock.takeConfirmation(30'101).has_value());
+}
+
+void test_ntp_cleanup_survives_cancel_and_full_queue_without_double_release() {
+    NtpSocketLease lease{7, 100};
+    unsigned posts = 0;
+    unsigned failedPosts = 0;
+    unsigned removals = 0;
+    const auto remove = [&] { ++removals; };
+    NtpExchange exchange{7, 100, {}, false, false};
+    exchange = {};
+    postNtpCleanup([&] {
+        ++posts;
+        return false;
+    }, [&] { ++failedPosts; });
+    TEST_ASSERT_FALSE(exchange.owns(7));
+    TEST_ASSERT_EQUAL_UINT(7, lease.owner);
+    TEST_ASSERT_EQUAL_UINT(1, posts);
+    TEST_ASSERT_EQUAL_UINT(1, failedPosts);
+    lease.releaseIf(lease.expired(20'099), remove);
+    TEST_ASSERT_EQUAL_UINT(0, removals);
+    lease.releaseIf(lease.expired(20'100), remove);
+    lease.releaseIf(lease.owner != exchange.id, remove);
+    TEST_ASSERT_EQUAL_UINT(1, removals);
+    lease = {8, 30'100};
+    exchange.id = 8;
+    lease.releaseIf(lease.expired(30'101), remove);
+    lease.releaseIf(lease.owner != exchange.id, remove);
+    TEST_ASSERT_EQUAL_UINT(8, lease.owner);
+    TEST_ASSERT_EQUAL_UINT(1, removals);
+}
+
 }  // namespace
 
 void setUp() {}
@@ -426,5 +689,11 @@ int main() {
     RUN_TEST(test_direct_clock_reads_and_confirmation_advance_the_monotonic_fence);
     RUN_TEST(test_station_events_are_gated_by_stop_start_and_real_address_time);
     RUN_TEST(test_provisioning_window_rejects_replays_and_latches_required_close);
+    RUN_TEST(test_station_submission_gates_radio_and_flash_even_if_expired_ap_can_close);
+    RUN_TEST(test_sta_recovery_rebuilds_only_after_drain_and_requires_new_start_confirmation);
+    RUN_TEST(test_sta_recovery_limits_failures_and_expired_ap_can_request_full_stop);
+    RUN_TEST(test_sta_deadline_uses_locked_dhcp_fact_after_earlier_empty_live_read);
+    RUN_TEST(test_ntp_late_packets_leave_timeout_and_send_failure_preserves_confirmed_time);
+    RUN_TEST(test_ntp_cleanup_survives_cancel_and_full_queue_without_double_release);
     return UNITY_END();
 }

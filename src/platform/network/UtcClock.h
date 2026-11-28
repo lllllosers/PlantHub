@@ -10,7 +10,7 @@ struct NtpObservation {
 };
 
 enum class UtcTrust { Unsynchronized, Confirmed, Rechecking, TimerFault };
-enum class SyncOutcome { None, Confirmed, NoReply, Rejected };
+enum class SyncOutcome { None, Confirmed, Failed, TimedOut, Rejected, Cancelled };
 
 struct UtcStatus {
     UtcTrust trust;
@@ -24,7 +24,7 @@ class UtcClock {
 public:
     void observeMonotonic(core::MonotonicMs now);
     bool acceptNtp(core::MonotonicMs now, NtpObservation reply);
-    void noReply() { lastAttempt_ = SyncOutcome::NoReply; }
+    void recordAttemptFailure(SyncOutcome outcome) { lastAttempt_ = outcome; }
     core::ClockSample sample(core::MonotonicMs now);
     UtcStatus status(core::MonotonicMs now);
     void rejected() { lastAttempt_ = SyncOutcome::Rejected; }

@@ -11,7 +11,7 @@ constexpr core::MonotonicMs ntpTimeoutMs = 20'000;
 constexpr std::size_t ntpPacketSize = 48;
 using NtpPacket = std::array<std::uint8_t, ntpPacketSize>;
 
-enum class NtpReply { Unrelated, Rejected, Accepted };
+enum class NtpReply { Unrelated, Late, Rejected, Accepted };
 
 struct NtpRequest {
     std::uint32_t server;
@@ -36,6 +36,30 @@ struct NtpExchange {
     void sendFailed(std::uint32_t requestId);
     bool record(std::uint32_t requestId, NtpReply result, NtpObservation observation);
     bool finished(core::MonotonicMs now) const;
+    SyncOutcome failureOutcome() const;
 };
+
+// PCB 与截止时刻只在 lwIP 核心锁下访问。撤销请求不会丢弃 PCB 所有权。
+struct NtpSocketLease {
+    std::uint32_t owner = 0;
+    core::MonotonicMs openedAt = 0;
+
+    bool expired(core::MonotonicMs now) const;
+
+    template <typename Remove>
+    void releaseIf(bool close, Remove remove) {
+        if (close && owner) {
+            owner = 0;
+            remove();
+        }
+    }
+};
+
+template <typename Post, typename Report>
+void postNtpCleanup(Post post, Report report) {
+    if (!post()) {
+        report();
+    }
+}
 
 }  // namespace planthub::platform

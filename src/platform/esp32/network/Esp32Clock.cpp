@@ -1,6 +1,7 @@
 #include "platform/esp32/network/Esp32Clock.h"
 #include "platform/network/NtpRequest.h"
 
+#include <esp_log.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -24,22 +25,48 @@ portMUX_TYPE exchangeLock = portMUX_INITIALIZER_UNLOCKED;
 NtpExchange exchange;
 std::uint32_t sequence = 0;
 
-// 仅由 lwIP TCP/IP 任务操作。
+// 仅在 lwIP 核心锁内操作。清理计时器在本启动周期内独立于 Esp32Clock 对象存活。
 udp_pcb* socket = nullptr;
-std::uint32_t socketOwner = 0;
+NtpSocketLease lease;
+esp_timer_handle_t cleanupTimer = nullptr;
 NtpRequest request{};
 
-void closeSocket() {
+void removeSocket() {
     if (socket) {
         udp_remove(socket);
         socket = nullptr;
     }
-    socketOwner = 0;
+}
+
+void closeSocket() {
+    lease.releaseIf(true, removeSocket);
+}
+
+void expireSocket(void*) {
+    // ESP Timer 任务负责超时兜底，普通服务无须等待 TCP/IP 任务腾出队列。
+    LOCK_TCPIP_CORE();
+    lease.releaseIf(lease.expired(Esp32Clock::monotonicMs()), removeSocket);
+    UNLOCK_TCPIP_CORE();
+}
+
+bool armSocketCleanup(MonotonicMs remaining) {
+    if (!cleanupTimer) {
+        esp_timer_create_args_t config{};
+        config.callback = expireSocket;
+        config.dispatch_method = ESP_TIMER_TASK;
+        config.name = "ntp_cleanup";
+        if (esp_timer_create(&config, &cleanupTimer) != ESP_OK) {
+            return false;
+        }
+    }
+    const auto stopped = esp_timer_stop(cleanupTimer);
+    return (stopped == ESP_OK || stopped == ESP_ERR_INVALID_STATE) &&
+           esp_timer_start_once(cleanupTimer, remaining * 1'000) == ESP_OK;
 }
 
 void closeInactive(void*) {
     portENTER_CRITICAL(&exchangeLock);
-    const bool inactive = socketOwner != exchange.id;
+    const bool inactive = lease.owner != exchange.id;
     portEXIT_CRITICAL(&exchangeLock);
     if (inactive) {
         closeSocket();
@@ -47,8 +74,11 @@ void closeInactive(void*) {
 }
 
 void markSendFailure(std::uint32_t id) {
+    const auto now = Esp32Clock::monotonicMs();
     portENTER_CRITICAL(&exchangeLock);
-    exchange.sendFailed(id);
+    if (now >= exchange.openedAt && now - exchange.openedAt < ntpTimeoutMs) {
+        exchange.sendFailed(id);
+    }
     portEXIT_CRITICAL(&exchangeLock);
 }
 
@@ -56,13 +86,13 @@ void receivePacket(void*, udp_pcb*, pbuf* packet, const ip_addr_t* source, u16_t
     portENTER_CRITICAL(&exchangeLock);
     const auto receivedAt = Esp32Clock::monotonicMs();
     bool complete = false;
-    if (exchange.owns(socketOwner) && !exchange.reply && source && IP_IS_V4(source)) {
+    if (exchange.owns(lease.owner) && !exchange.reply && source && IP_IS_V4(source)) {
         NtpPacket bytes{};
         pbuf_copy_partial(packet, bytes.data(), bytes.size(), 0);
         NtpObservation observation{};
         const auto result = request.receive(ip4_addr_get_u32(ip_2_ip4(source)), port, receivedAt,
                                             bytes, packet->tot_len, observation);
-        complete = exchange.record(socketOwner, result, observation);
+        complete = exchange.record(lease.owner, result, observation);
     }
     portEXIT_CRITICAL(&exchangeLock);
     pbuf_free(packet);
@@ -81,12 +111,13 @@ void sendQuery(const char*, const ip_addr_t* server, void* argument) {
         return;
     }
     const auto now = Esp32Clock::monotonicMs();
-    if (!server || !IP_IS_V4(server) || now < opened || now - opened >= ntpTimeoutMs) {
+    if (!server || !IP_IS_V4(server) || now < opened || now - opened >= ntpTimeoutMs ||
+        !armSocketCleanup(ntpTimeoutMs - (now - opened))) {
         markSendFailure(id);
         return;
     }
     socket = udp_new_ip_type(IPADDR_TYPE_V4);
-    socketOwner = id;
+    lease = {id, opened};
     if (!socket || udp_bind(socket, IP4_ADDR_ANY, 0) != ERR_OK) {
         closeSocket();
         markSendFailure(id);
@@ -157,8 +188,9 @@ void Esp32Clock::stopSntp() {
         exchange = {};
         portEXIT_CRITICAL(&exchangeLock);
         active_ = 0;
-        // 队列满也先吊销归属。下一次 lwIP 请求开始前仍会回收旧 PCB。
-        tcpip_try_callback(closeInactive, nullptr);
+        postNtpCleanup([] { return tcpip_try_callback(closeInactive, nullptr) == ERR_OK; }, [] {
+            ESP_LOGE("PlantHubClock", "NTP cleanup deferred to deadline");
+        });
     }
 }
 
@@ -168,7 +200,7 @@ void Esp32Clock::service(bool stationReady) {
         utc_.observeMonotonic(now);
         if (active_) {
             stopSntp();
-            utc_.noReply();
+            utc_.recordAttemptFailure(SyncOutcome::Cancelled);
         }
         interval_ = shortInterval;
         return;
@@ -191,10 +223,8 @@ void Esp32Clock::service(bool stationReady) {
             if (utc_.acceptNtp(monotonicMs(), *result.reply)) {
                 interval_ = normalInterval;
             }
-        } else if (result.rejected) {
-            utc_.rejected();
         } else {
-            utc_.noReply();
+            utc_.recordAttemptFailure(result.failureOutcome());
         }
         return;
     }
@@ -210,7 +240,7 @@ void Esp32Clock::service(bool stationReady) {
     portEXIT_CRITICAL(&exchangeLock);
     if (tcpip_try_callback(resolveServer, reinterpret_cast<void*>(static_cast<std::uintptr_t>(active_))) != ERR_OK) {
         stopSntp();
-        utc_.noReply();
+        utc_.recordAttemptFailure(SyncOutcome::Failed);
         interval_ = shortInterval;
     }
 }

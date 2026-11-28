@@ -6,6 +6,8 @@ namespace {
 constexpr core::MonotonicMs connectTimeout = 20'000;
 constexpr core::MonotonicMs minBackoff = 2'000;
 constexpr core::MonotonicMs maxBackoff = 60'000;
+constexpr core::MonotonicMs lifecycleWait = 2'000;
+constexpr unsigned lifecycleAttempts = 3;
 
 bool validSsid(std::string_view ssid) {
     return !ssid.empty() && ssid.size() <= 32 && ssid.find('\0') == std::string_view::npos;
@@ -144,6 +146,12 @@ void StationLink::lost() {
     }
 }
 
+void StationLink::isolate() {
+    phase_ = Phase::Isolated;
+    restart_ = false;
+    addressAt_.reset();
+}
+
 void StationLink::address(core::MonotonicMs now, bool assigned) {
     if (phase_ != Phase::Connecting) {
         return;
@@ -153,6 +161,11 @@ void StationLink::address(core::MonotonicMs now, bool assigned) {
     } else if (!addressAt_) {
         addressAt_ = now;
     }
+}
+
+StationAction StationLink::poll(StationRetry& retry, core::MonotonicMs now, bool liveAddress) const {
+    // 连接期限只依据同一锁内的 DHCP 事实。在线后再核对实际链路。
+    return retry.poll(now, retry.state() == StationState::Connecting || liveAddress ? addressAt_ : std::nullopt);
 }
 
 bool StationLink::ready() const {
@@ -165,6 +178,23 @@ bool StationLink::waiting() const {
 
 bool StationLink::awaitingStop() const {
     return phase_ == Phase::Stopping;
+}
+
+void StationRecovery::begin(core::MonotonicMs now, bool stopAlreadyFailed) {
+    phase_ = Phase::Stop;
+    since_ = now;
+    attempts_ = stopAlreadyFailed ? 1 : 0;
+    delay_ = stopAlreadyFailed;
+}
+
+bool StationRecovery::overdue(core::MonotonicMs now, core::MonotonicMs since) {
+    return now < since || now - since >= lifecycleWait;
+}
+
+void StationRecovery::failed(core::MonotonicMs now) {
+    phase_ = attempts_ >= lifecycleAttempts ? Phase::Fault : Phase::Stop;
+    since_ = now;
+    delay_ = true;
 }
 
 void ProvisioningWindow::open(std::uint64_t authorization, core::MonotonicMs now) {

@@ -21,8 +21,6 @@ struct NetworkStatus {
     bool provisioningCloseFailed;
 };
 
-enum class StationConfigResult { Invalid, Unavailable, SaveFailed, SavedOffline, Applied };
-
 // 本启动周期唯一 Wi-Fi 驱动所有者。由普通网络服务上下文顺序调用。
 class Esp32Network {
 public:
@@ -35,18 +33,30 @@ public:
     void service(core::MonotonicMs now);
     NetworkStatus status() const;
 
-    // 仅供已授权的配网调用方使用。STA 凭据由 Wi-Fi 驱动的 NVS 配置持久化。
-    StationConfigResult configureStation(std::string_view ssid, std::string_view secret, core::MonotonicMs now);
+    // 可信调用方先认证提交及来源，再从服务端授权上下文取编号。客户端输入本身不能授权。
+    StationConfigResult configureStationFromProvisioning(std::uint64_t authorization, std::string_view ssid,
+                                                         std::string_view secret);
+    // 仅供已认证且有配置权限的局域网管理员调用，不依赖临时 AP 窗口。
+    StationConfigResult configureStationAsAdministrator(std::string_view ssid, std::string_view secret);
     // 调用方只为新授权分配严格递增的编号。同一授权重试必须复用原编号。
     bool startProvisioning(std::uint64_t authorization, std::string_view ssid, std::string_view secret,
                            core::MonotonicMs now);
     bool stopProvisioning(core::MonotonicMs now);
 
 private:
+    bool initializeRadio(bool loadSaved);
     bool startRadio(core::MonotonicMs now);
     bool stopRadio();
+    bool forceRadioStop();
     bool setStationEnabled(bool enabled, core::MonotonicMs now);
+    bool stopAndFence(core::MonotonicMs now);
+    void serviceRecovery(core::MonotonicMs now);
+    void destroyInterfaces();
     void release();
+    StationConfigResult configureStation(std::optional<std::uint64_t> authorization, std::string_view ssid,
+                                        std::string_view secret);
+    void provisioningClosed();
+    StationLink linkSnapshot() const;
     std::optional<esp_netif_ip_info_t> stationIPv4() const;
     std::optional<core::MonotonicMs> stationAddressAt() const;
     static void receiveEvent(void* context, esp_event_base_t base, std::int32_t event, void* data);
@@ -54,9 +64,13 @@ private:
     esp_netif_t* sta_ = nullptr;
     esp_netif_t* ap_ = nullptr;
     esp_event_handler_instance_t wifiEvents_ = nullptr;
+    esp_event_handler_instance_t recoveryEvents_ = nullptr;
     void* staLwip_ = nullptr;
     mutable portMUX_TYPE linkLock_ = portMUX_INITIALIZER_UNLOCKED;
     StationLink link_;
+    StationRecovery recovery_;
+    std::uint64_t recoveryFence_ = 0;
+    std::uint64_t passedFence_ = 0;  // 由 linkLock_ 保护。
     bool stationEnabled_ = false;
     bool stationStopRequired_ = false;
     std::optional<core::MonotonicMs> lifecycleAttempt_;

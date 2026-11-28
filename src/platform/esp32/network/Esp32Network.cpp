@@ -18,6 +18,8 @@ static_assert(LWIP_NETIF_EXT_STATUS_CALLBACK && LWIP_TCPIP_CORE_LOCKING,
 constexpr core::MonotonicMs closeRetry = 2'000;
 netif_ext_callback_t stationCallback;
 Esp32Network* stationOwner = nullptr;  // 由 lwIP 核心锁保护。
+ESP_EVENT_DEFINE_BASE(PLANTHUB_WIFI_DRAIN);
+std::uint64_t nextFence = 0;  // 唯一网络所有者的普通服务上下文。
 
 std::optional<esp_netif_ip_info_t> ipv4(esp_netif_t* netif) {
     esp_netif_ip_info_t info{};
@@ -41,10 +43,16 @@ Esp32Network::~Esp32Network() {
 
 bool Esp32Network::begin(core::MonotonicMs now) {
     if (initialized_) {
+        if (recovery_.faulted()) {
+            recovery_.begin(now);
+        }
+        if (recovery_.active()) {
+            return false;
+        }
         if (closeFailed_ && !running_ && !stopProvisioning(now)) {
             return false;
         }
-        return running_ || startRadio(now);
+        return !recovery_.active() && (running_ || startRadio(now));
     }
     if (esp_netif_init() != ESP_OK) {
         return false;
@@ -53,6 +61,16 @@ bool Esp32Network::begin(core::MonotonicMs now) {
     if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE) {
         return false;
     }
+    if (esp_event_handler_instance_register(PLANTHUB_WIFI_DRAIN, 0, receiveEvent, this,
+                                            &recoveryEvents_) != ESP_OK || !initializeRadio(true)) {
+        release();
+        return false;
+    }
+    initialized_ = true;
+    return startRadio(now);
+}
+
+bool Esp32Network::initializeRadio(bool loadSaved) {
     // Wi-Fi 驱动连接日志可能包含 SSID，平台诊断只暴露连接状态。
     esp_log_level_set("wifi", ESP_LOG_NONE);
     wifi_init_config_t driver = WIFI_INIT_CONFIG_DEFAULT();
@@ -71,13 +89,11 @@ bool Esp32Network::begin(core::MonotonicMs now) {
         esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, receiveEvent, this,
                                             &wifiEvents_) != ESP_OK ||
         esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK || esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
-        esp_wifi_get_config(WIFI_IF_STA, &saved) != ESP_OK) {
-        release();
+        (loadSaved && esp_wifi_get_config(WIFI_IF_STA, &saved) != ESP_OK)) {
         return false;
     }
     staLwip_ = esp_netif_get_netif_impl(sta_);
     if (!staLwip_) {
-        release();
         return false;
     }
     LOCK_TCPIP_CORE();
@@ -95,17 +111,16 @@ bool Esp32Network::begin(core::MonotonicMs now) {
         }
     });
     UNLOCK_TCPIP_CORE();
-    configured_ = saved.sta.ssid[0] != 0;
-    initialized_ = true;
-    return startRadio(now);
+    if (loadSaved) {
+        configured_ = saved.sta.ssid[0] != 0;
+    }
+    return true;
 }
 
 bool Esp32Network::startRadio(core::MonotonicMs now) {
     // 保存凭据和停止射频后重新核对截止时间，避免用旧轮询时刻恢复 AP。
     if (window_.shouldClose(Esp32Clock::monotonicMs(), false)) {
-        provisioning_.reset();
-        window_.closed();
-        closeFailed_ = false;
+        provisioningClosed();
     }
     retry_.reset(configured_, now);
     // 在启动射频前提交本次 AP 的 WPA2 参数，避免广播默认 AP。
@@ -156,14 +171,77 @@ bool Esp32Network::stopRadio() {
             return false;
         }
         if (result == ESP_ERR_WIFI_NOT_STARTED && stationEnabled_) {
-            // 缺少停止确认时不允许重新启用地址接收。
+            // SDK 未产生本轮停止事件，须先走受控清理。
             lifecycleLate_ = true;
+            running_ = stationEnabled_ = false;
+            recovery_.begin(Esp32Clock::monotonicMs());
+            return false;
         }
     }
     running_ = false;
     stationEnabled_ = false;
     stationStopRequired_ = false;
     return true;
+}
+
+bool Esp32Network::forceRadioStop() {
+    portENTER_CRITICAL(&linkLock_);
+    link_.isolate();
+    portEXIT_CRITICAL(&linkLock_);
+    if (driverOwned_) {
+        const auto result = esp_wifi_stop();
+        if (result != ESP_OK && result != ESP_ERR_WIFI_NOT_STARTED && result != ESP_ERR_WIFI_NOT_INIT) {
+            return false;
+        }
+    }
+    running_ = stationEnabled_ = stationStopRequired_ = false;
+    return true;
+}
+
+bool Esp32Network::stopAndFence(core::MonotonicMs now) {
+    const bool closingAp = window_.shouldClose(now, false);
+    if (!forceRadioStop()) {
+        if (closingAp) {
+            closeAttempt_ = now;
+            closeFailed_ = true;
+            window_.noteCloseFailure();
+        }
+        return false;
+    }
+    if (closingAp) {
+        provisioningClosed();
+    }
+    if (sta_) {
+        const auto result = esp_netif_dhcpc_stop(sta_);
+        if (result != ESP_OK && result != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+            return false;
+        }
+    }
+    if (driverOwned_) {
+        const auto result = esp_wifi_deinit();
+        if (result != ESP_OK && result != ESP_ERR_WIFI_NOT_INIT) {
+            return false;
+        }
+        driverOwned_ = false;
+    }
+    // 停止旧事件生产者后，用默认事件队列的 FIFO 边界排空已投递事件。
+    recoveryFence_ = ++nextFence;
+    return esp_event_post(PLANTHUB_WIFI_DRAIN, 0, &recoveryFence_, sizeof(recoveryFence_), 0) == ESP_OK;
+}
+
+void Esp32Network::serviceRecovery(core::MonotonicMs now) {
+    recovery_.service(now, [&] { return stopAndFence(now); }, [&] {
+        portENTER_CRITICAL(&linkLock_);
+        const bool passed = passedFence_ == recoveryFence_;
+        portEXIT_CRITICAL(&linkLock_);
+        return passed;
+    }, [&] {
+        destroyInterfaces();
+        return initializeRadio(false) && startRadio(Esp32Clock::monotonicMs());
+    }, [&] { return linkSnapshot().ready(); });
+    if (!recovery_.active()) {
+        lifecycleLate_ = false;
+    }
 }
 
 bool Esp32Network::setStationEnabled(bool enabled, core::MonotonicMs now) {
@@ -191,10 +269,7 @@ bool Esp32Network::setStationEnabled(bool enabled, core::MonotonicMs now) {
     return false;
 }
 
-void Esp32Network::release() {
-    if (!driverOwned_) {
-        return;
-    }
+void Esp32Network::destroyInterfaces() {
     if (staLwip_) {
         LOCK_TCPIP_CORE();
         netif_remove_ext_callback(&stationCallback);
@@ -206,7 +281,6 @@ void Esp32Network::release() {
         esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifiEvents_);
         wifiEvents_ = nullptr;
     }
-    esp_wifi_stop();
     if (ap_) {
         esp_netif_destroy_default_wifi(ap_);
         ap_ = nullptr;
@@ -215,44 +289,72 @@ void Esp32Network::release() {
         esp_netif_destroy_default_wifi(sta_);
         sta_ = nullptr;
     }
-    esp_wifi_deinit();
+}
+
+void Esp32Network::release() {
+    forceRadioStop();
+    if (recoveryEvents_) {
+        esp_event_handler_instance_unregister(PLANTHUB_WIFI_DRAIN, 0, recoveryEvents_);
+        recoveryEvents_ = nullptr;
+    }
+    destroyInterfaces();
+    if (driverOwned_) {
+        esp_wifi_deinit();
+    }
     driverOwned_ = initialized_ = running_ = false;
 }
 
-StationConfigResult Esp32Network::configureStation(std::string_view ssid, std::string_view secret,
-                                                   core::MonotonicMs now) {
+StationConfigResult Esp32Network::configureStationFromProvisioning(std::uint64_t authorization, std::string_view ssid,
+                                                                   std::string_view secret) {
+    return configureStation(authorization, ssid, secret);
+}
+
+StationConfigResult Esp32Network::configureStationAsAdministrator(std::string_view ssid, std::string_view secret) {
+    return configureStation(std::nullopt, ssid, secret);
+}
+
+StationConfigResult Esp32Network::configureStation(std::optional<std::uint64_t> authorization, std::string_view ssid,
+                                                   std::string_view secret) {
     if (!validStationCredentials(ssid, secret)) {
         return StationConfigResult::Invalid;
     }
-    if (window_.shouldClose(now, false) && !stopProvisioning(now)) {
-        return StationConfigResult::Unavailable;
-    }
-    if (!initialized_ || !stopRadio()) {
-        return StationConfigResult::Unavailable;
-    }
-
-    wifi_config_t candidate{};
-    copyBytes(candidate.sta.ssid, ssid);
-    copyBytes(candidate.sta.password, secret);
-    candidate.sta.threshold.authmode = secret.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    configured_ = esp_wifi_set_mode(provisioning_ ? WIFI_MODE_APSTA : WIFI_MODE_STA) == ESP_OK &&
-                  esp_wifi_set_storage(WIFI_STORAGE_FLASH) == ESP_OK &&
-                  esp_wifi_set_config(WIFI_IF_STA, &candidate) == ESP_OK;
-    if (configured_) {
-        window_.savedStation();
-    } else {
-        window_.stationSaveFailed();
-    }
-    const bool started = startRadio(now);
-    if (!configured_) {
-        return StationConfigResult::SaveFailed;
-    }
-    return started ? StationConfigResult::Applied : StationConfigResult::SavedOffline;
+    const auto now = Esp32Clock::monotonicMs();
+    return window_.submitStation(authorization, now, [&] {
+        if (!initialized_ || recovery_.active() || (authorization && !running_) || !stopRadio()) {
+            return StationConfigResult::Unavailable;
+        }
+        if (!window_.accepts(authorization, Esp32Clock::monotonicMs())) {
+            startRadio(Esp32Clock::monotonicMs());  // 已停射频，只恢复仍有效的服务。
+            return StationConfigResult::Unauthorized;
+        }
+        wifi_config_t candidate{};
+        copyBytes(candidate.sta.ssid, ssid);
+        copyBytes(candidate.sta.password, secret);
+        candidate.sta.threshold.authmode = secret.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+        const bool storageReady = esp_wifi_set_mode(provisioning_ ? WIFI_MODE_APSTA : WIFI_MODE_STA) == ESP_OK &&
+                                  esp_wifi_set_storage(WIFI_STORAGE_FLASH) == ESP_OK;
+        const auto beforeSave = Esp32Clock::monotonicMs();
+        if (!window_.accepts(authorization, beforeSave)) {
+            startRadio(beforeSave);
+            return StationConfigResult::Unauthorized;
+        }
+        configured_ = storageReady && esp_wifi_set_config(WIFI_IF_STA, &candidate) == ESP_OK;
+        if (configured_) {
+            window_.savedStation();
+        } else {
+            window_.stationSaveFailed();
+        }
+        const bool started = startRadio(Esp32Clock::monotonicMs());
+        if (!configured_) {
+            return StationConfigResult::SaveFailed;
+        }
+        return started ? StationConfigResult::Applied : StationConfigResult::SavedOffline;
+    });
 }
 
 bool Esp32Network::startProvisioning(std::uint64_t authorization, std::string_view ssid, std::string_view secret,
                                      core::MonotonicMs now) {
-    if (!initialized_ || !validProvisioningCredentials(ssid, secret)) {
+    if (!initialized_ || recovery_.active() || !validProvisioningCredentials(ssid, secret)) {
         return false;
     }
     if (window_.sameAuthorization(authorization)) {
@@ -287,34 +389,57 @@ bool Esp32Network::stopProvisioning(core::MonotonicMs now) {
         return true;
     }
     window_.requestClose();
+    if (recovery_.active() && !recovery_.faulted()) {
+        // 正在进行的受控停止负责关闭 AP，避免在同一轮重复下发停机命令。
+        if (!driverOwned_) {
+            provisioningClosed();
+            return true;
+        }
+        return false;
+    }
     if (closeFailed_ && closeAttempt_ && now >= *closeAttempt_ && now - *closeAttempt_ < closeRetry) {
         return false;
     }
     closeAttempt_ = now;
-    const bool keepStationBackoff = running_ && !stationEnabled_;
-    const bool dropped = running_ && stationEnabled_ && esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK;
-    bool stopped = dropped;
-    if (!dropped && !running_ && closeFailed_) {
-        const auto result = esp_wifi_stop();
-        stopped = result == ESP_OK || result == ESP_ERR_WIFI_NOT_STARTED;
-    } else if (!dropped) {
-        stopped = stopRadio();
-    }
-    if (!stopped) {
+    const bool recovering = recovery_.active() || linkSnapshot().waiting() || (!running_ && closeFailed_);
+    const bool keepStationBackoff = !recovering && running_ && !stationEnabled_;
+    const auto result = window_.closeRadio(!recovering && running_ && stationEnabled_, [] {
+        return esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK;
+    }, [&] {
+        if (!recovering) {
+            return stopRadio();
+        }
+        const bool stopped = forceRadioStop();
+        if (!recovery_.active()) {
+            recovery_.begin(now, !stopped);
+        }
+        return stopped;
+    });
+    if (result == ProvisioningClose::Failed) {
         closeFailed_ = true;
-        window_.noteCloseFailure();
         return false;
     }
-    provisioning_.reset();
-    window_.closed();
-    closeFailed_ = false;
+    provisioningClosed();
     if (keepStationBackoff && esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK) {
         // AP 已停止。到达原退避期限后再开启 STA。
         running_ = true;
-    } else if (!dropped) {
+    } else if (result == ProvisioningClose::RadioStopped && !recovering) {
         startRadio(now);
     }
     return true;
+}
+
+void Esp32Network::provisioningClosed() {
+    provisioning_.reset();
+    window_.closed();
+    closeFailed_ = false;
+}
+
+StationLink Esp32Network::linkSnapshot() const {
+    portENTER_CRITICAL(&linkLock_);
+    const auto link = link_;
+    portEXIT_CRITICAL(&linkLock_);
+    return link;
 }
 
 std::optional<esp_netif_ip_info_t> Esp32Network::stationIPv4() const {
@@ -336,8 +461,10 @@ NetworkStatus Esp32Network::status() const {
     const auto station = retry_.state();
     const auto address = station == StationState::Online ? stationIPv4() : std::nullopt;
     const bool provisioning = provisioning_.has_value() && (running_ || closeFailed_);
+    const auto issue = recovery_.faulted() ? StationIssue::LifecycleFault :
+        (lifecycleLate_ || recovery_.active() ? StationIssue::Lifecycle : retry_.issue());
     return {running_, station == StationState::Online && !address ? StationState::Waiting : station,
-            lifecycleLate_ ? StationIssue::Lifecycle : retry_.issue(), provisioning, address,
+            issue, provisioning, address,
             provisioning ? ipv4(ap_) : std::nullopt, closeFailed_};
 }
 
@@ -346,14 +473,25 @@ void Esp32Network::service(core::MonotonicMs now) {
         (!closeAttempt_ || now < *closeAttempt_ || now - *closeAttempt_ >= closeRetry)) {
         stopProvisioning(now);
     }
+    if (recovery_.active()) {
+        serviceRecovery(now);
+        return;
+    }
     if (!running_) {
         return;
     }
-    portENTER_CRITICAL(&linkLock_);
-    const auto link = link_;
-    portEXIT_CRITICAL(&linkLock_);
+    const auto link = linkSnapshot();
     if (link.waiting()) {
-        if (lifecycleAttempt_ && now >= *lifecycleAttempt_ && now - *lifecycleAttempt_ >= closeRetry) {
+        if (lifecycleAttempt_ && StationRecovery::overdue(now, *lifecycleAttempt_)) {
+            portENTER_CRITICAL(&linkLock_);
+            const bool stillWaiting = link_.waiting();
+            if (stillWaiting) {
+                link_.isolate();
+            }
+            portEXIT_CRITICAL(&linkLock_);
+            if (stillWaiting) {
+                recovery_.begin(now);
+            }
             lifecycleLate_ = true;
         }
         return;
@@ -363,6 +501,8 @@ void Esp32Network::service(core::MonotonicMs now) {
             lifecycleLate_ = !setStationEnabled(!stationStopRequired_, now);
             if (!lifecycleLate_) {
                 stationStopRequired_ = false;
+            } else {
+                recovery_.begin(now);
             }
         }
         return;
@@ -371,14 +511,19 @@ void Esp32Network::service(core::MonotonicMs now) {
     if (retry_.state() == StationState::Waiting && !link.ready()) {
         return;
     }
-    const auto addressAt = stationIPv4() ? stationAddressAt() : std::nullopt;
-    const auto observedAt = Esp32Clock::monotonicMs();
     const bool connecting = retry_.state() == StationState::Connecting;
-    switch (retry_.poll(observedAt, addressAt)) {
+    const bool liveAddress = retry_.state() == StationState::Online && stationIPv4().has_value();
+    portENTER_CRITICAL(&linkLock_);
+    const auto observedAt = Esp32Clock::monotonicMs();
+    const auto action = link_.poll(retry_, observedAt, liveAddress);
+    if (action == StationAction::Connect) {
+        link_.connect();
+    } else if (action == StationAction::Disconnect) {
+        link_.lost();
+    }
+    portEXIT_CRITICAL(&linkLock_);
+    switch (action) {
         case StationAction::Connect:
-            portENTER_CRITICAL(&linkLock_);
-            link_.connect();
-            portEXIT_CRITICAL(&linkLock_);
             if (esp_wifi_connect() != ESP_OK) {
                 retry_.connectFailed(observedAt);
                 stationStopRequired_ = true;
@@ -386,24 +531,23 @@ void Esp32Network::service(core::MonotonicMs now) {
             break;
         case StationAction::Disconnect:
             stationStopRequired_ = true;
-            portENTER_CRITICAL(&linkLock_);
-            link_.lost();
-            portEXIT_CRITICAL(&linkLock_);
             break;
         case StationAction::None:
             break;
     }
-    if (connecting && retry_.state() == StationState::Online && window_.shouldClose(now, true) &&
+    if (connecting && retry_.state() == StationState::Online && stationIPv4() && window_.shouldClose(now, true) &&
         window_.autoClosePending()) {
         stopProvisioning(now);
     }
 }
 
-void Esp32Network::receiveEvent(void* context, esp_event_base_t, std::int32_t event, void*) {
+void Esp32Network::receiveEvent(void* context, esp_event_base_t base, std::int32_t event, void* data) {
     auto& network = *static_cast<Esp32Network*>(context);
     // SDK 默认处理器先运行。STA_STOP 之后 DHCP 已退出，下一次 STA_START 才开放连接。
     portENTER_CRITICAL(&network.linkLock_);
-    if (event == WIFI_EVENT_STA_STOP) {
+    if (base == PLANTHUB_WIFI_DRAIN && data) {
+        network.passedFence_ = *static_cast<const std::uint64_t*>(data);
+    } else if (base == WIFI_EVENT && event == WIFI_EVENT_STA_STOP) {
         network.link_.stopped();
     } else if (event == WIFI_EVENT_STA_START) {
         network.link_.started();

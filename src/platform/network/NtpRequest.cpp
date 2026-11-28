@@ -42,8 +42,11 @@ NtpReply NtpRequest::receive(std::uint32_t source, std::uint16_t port, core::Mon
     if (source != server || port != 123 || size < 32 || timestamp(bytes, 24) != token) {
         return NtpReply::Unrelated;
     }
+    if (receivedAt >= openedAt && receivedAt - openedAt >= ntpTimeoutMs) {
+        return NtpReply::Late;
+    }
     const auto version = (bytes[0] >> 3) & 7;
-    if (receivedAt < sentAt || receivedAt < openedAt || receivedAt - openedAt >= ntpTimeoutMs ||
+    if (receivedAt < sentAt || receivedAt < openedAt ||
         size != ntpPacketSize || (bytes[0] & 7) != 4 || (version != 3 && version != 4) ||
         (bytes[0] >> 6) == 3 || bytes[1] < 1 || bytes[1] > 15) {
         return NtpReply::Rejected;
@@ -80,6 +83,17 @@ bool NtpExchange::record(std::uint32_t requestId, NtpReply result, NtpObservatio
 
 bool NtpExchange::finished(core::MonotonicMs now) const {
     return reply || failed || (now >= openedAt && now - openedAt >= ntpTimeoutMs);
+}
+
+SyncOutcome NtpExchange::failureOutcome() const {
+    if (failed) {
+        return SyncOutcome::Failed;
+    }
+    return rejected ? SyncOutcome::Rejected : SyncOutcome::TimedOut;
+}
+
+bool NtpSocketLease::expired(core::MonotonicMs now) const {
+    return owner && (now < openedAt || now - openedAt >= ntpTimeoutMs);
 }
 
 }  // namespace planthub::platform
