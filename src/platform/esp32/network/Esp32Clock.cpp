@@ -10,6 +10,7 @@
 #include <lwip/tcpip.h>
 #include <lwip/udp.h>
 
+#include <atomic>
 #include <limits>
 
 namespace planthub::platform {
@@ -18,6 +19,7 @@ namespace {
 using core::MonotonicMs;
 constexpr MonotonicMs shortInterval = 30'000;
 constexpr MonotonicMs normalInterval = 3'600'000;
+constexpr std::uint64_t cleanupRetryUs = 100'000;
 constexpr char timeServer[] = "pool.ntp.org";
 
 // 邮箱仅保存当前请求。DNS 参数按值携带请求号，不引用设备对象。
@@ -25,10 +27,12 @@ portMUX_TYPE exchangeLock = portMUX_INITIALIZER_UNLOCKED;
 NtpExchange exchange;
 std::uint32_t sequence = 0;
 
-// 仅在 lwIP 核心锁内操作。清理计时器在本启动周期内独立于 Esp32Clock 对象存活。
+// PCB 和租期仅由 TCP/IP 任务操作。定时器和预分配消息独立于 Esp32Clock 对象存活。
 udp_pcb* socket = nullptr;
 NtpSocketLease lease;
 esp_timer_handle_t cleanupTimer = nullptr;
+tcpip_callback_msg* cleanupMessage = nullptr;
+std::atomic_flag cleanupQueued = ATOMIC_FLAG_INIT;
 NtpRequest request{};
 
 void removeSocket() {
@@ -42,26 +46,44 @@ void closeSocket() {
     lease.releaseIf(true, removeSocket);
 }
 
-void expireSocket(void*) {
-    // ESP Timer 任务负责超时兜底，普通服务无须等待 TCP/IP 任务腾出队列。
-    LOCK_TCPIP_CORE();
-    lease.releaseIf(lease.expired(Esp32Clock::monotonicMs()), removeSocket);
-    UNLOCK_TCPIP_CORE();
+void expireSocketOnTcpip(void*) {
+    cleanupQueued.clear();
+    const auto now = Esp32Clock::monotonicMs();
+    if (lease.expired(now)) {
+        closeSocket();
+    } else if (lease.owner) {
+        // 旧计时事件可能早于新 PCB 的截止时刻。
+        esp_timer_start_once(cleanupTimer, (ntpTimeoutMs - (now - lease.openedAt)) * 1'000);
+    }
+}
+
+void postSocketExpiry(void*) {
+    if (!cleanupQueued.test_and_set() && tcpip_callbackmsg_trycallback(cleanupMessage) != ERR_OK) {
+        cleanupQueued.clear();
+        // 队列满时稍后重试。若 TCP/IP 任务已启动了另一个计时，本次启动会被拒绝。
+        esp_timer_start_once(cleanupTimer, cleanupRetryUs);
+    }
 }
 
 bool armSocketCleanup(MonotonicMs remaining) {
+    if (!cleanupMessage) {
+        cleanupMessage = tcpip_callbackmsg_new(expireSocketOnTcpip, nullptr);
+        if (!cleanupMessage) {
+            return false;
+        }
+    }
     if (!cleanupTimer) {
         esp_timer_create_args_t config{};
-        config.callback = expireSocket;
+        config.callback = postSocketExpiry;
         config.dispatch_method = ESP_TIMER_TASK;
         config.name = "ntp_cleanup";
         if (esp_timer_create(&config, &cleanupTimer) != ESP_OK) {
             return false;
         }
     }
-    const auto stopped = esp_timer_stop(cleanupTimer);
-    return (stopped == ESP_OK || stopped == ESP_ERR_INVALID_STATE) &&
-           esp_timer_start_once(cleanupTimer, remaining * 1'000) == ESP_OK;
+    // 保留已安排的唤醒。若唤醒早于新截止时间，TCP/IP 回调会继续安排清理。
+    const auto result = esp_timer_start_once(cleanupTimer, remaining * 1'000);
+    return result == ESP_OK || result == ESP_ERR_INVALID_STATE;
 }
 
 void closeInactive(void*) {

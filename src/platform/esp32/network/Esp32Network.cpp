@@ -477,23 +477,11 @@ void Esp32Network::service(core::MonotonicMs now) {
         serviceRecovery(now);
         return;
     }
-    if (!running_) {
-        return;
-    }
-    const auto link = linkSnapshot();
-    if (link.waiting()) {
-        if (lifecycleAttempt_ && StationRecovery::overdue(now, *lifecycleAttempt_)) {
-            portENTER_CRITICAL(&linkLock_);
-            const bool stillWaiting = link_.waiting();
-            if (stillWaiting) {
-                link_.isolate();
-            }
-            portEXIT_CRITICAL(&linkLock_);
-            if (stillWaiting) {
-                recovery_.begin(now);
-            }
-            lifecycleLate_ = true;
-        }
+    portENTER_CRITICAL(&linkLock_);
+    const bool serviceStation = recovery_.stationWorkReady(link_, running_, lifecycleAttempt_, now);
+    const bool canConnect = link_.ready();
+    portEXIT_CRITICAL(&linkLock_);
+    if (!serviceStation) {
         return;
     }
     if (stationStopRequired_ || (!stationEnabled_ && retry_.ready(now))) {
@@ -508,7 +496,7 @@ void Esp32Network::service(core::MonotonicMs now) {
         return;
     }
     lifecycleLate_ = false;
-    if (retry_.state() == StationState::Waiting && !link.ready()) {
+    if (retry_.state() == StationState::Waiting && !canConnect) {
         return;
     }
     const bool connecting = retry_.state() == StationState::Connecting;

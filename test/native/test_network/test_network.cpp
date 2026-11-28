@@ -584,6 +584,56 @@ void test_sta_recovery_limits_failures_and_expired_ap_can_request_full_stop() {
     }
 }
 
+void test_sta_missing_stop_then_start_failure_recovers_while_radio_is_off() {
+    StationLink link;
+    StationRecovery recovery;
+    link.starting();
+    link.started();
+    link.connect();
+    link.address(99, true);
+    link.stopping();  // 旧 STA_STOP 未送达。
+    link.starting();
+    link.startFailed();
+    TEST_ASSERT_TRUE(link.awaitingStop());
+    TEST_ASSERT_FALSE(recovery.stationWorkReady(link, false, 100, 2'099));
+    TEST_ASSERT_FALSE(recovery.active());
+    TEST_ASSERT_FALSE(recovery.stationWorkReady(link, false, 100, 2'100));
+    TEST_ASSERT_TRUE(recovery.active());
+    TEST_ASSERT_FALSE(link.waiting());
+    link.stopped();
+    link.started();
+    link.address(2'100, true);
+    TEST_ASSERT_FALSE(link.ready());
+    TEST_ASSERT_FALSE(link.addressAt().has_value());
+
+    bool drained = false;
+    unsigned stops = 0;
+    unsigned rebuilds = 0;
+    const auto service = [&](MonotonicMs now) {
+        recovery.service(now, [&] {
+            ++stops;
+            return true;
+        }, [&] { return drained; }, [&] {
+            ++rebuilds;
+            link.starting();
+            return true;
+        }, [&] { return link.ready(); });
+    };
+    service(2'101);
+    service(2'102);
+    TEST_ASSERT_EQUAL_UINT(1, stops);
+    TEST_ASSERT_EQUAL_UINT(0, rebuilds);
+    drained = true;
+    service(2'103);
+    service(2'104);
+    TEST_ASSERT_EQUAL_UINT(1, rebuilds);
+    TEST_ASSERT_TRUE(recovery.active());
+    link.started();
+    service(2'105);
+    TEST_ASSERT_FALSE(recovery.active());
+    TEST_ASSERT_TRUE(recovery.stationWorkReady(link, true, 2'103, 2'105));
+}
+
 void test_sta_deadline_uses_locked_dhcp_fact_after_earlier_empty_live_read() {
     for (const MonotonicMs addressAt : {20'099, 20'100, 20'101}) {
         StationRetry retry;
@@ -692,6 +742,7 @@ int main() {
     RUN_TEST(test_station_submission_gates_radio_and_flash_even_if_expired_ap_can_close);
     RUN_TEST(test_sta_recovery_rebuilds_only_after_drain_and_requires_new_start_confirmation);
     RUN_TEST(test_sta_recovery_limits_failures_and_expired_ap_can_request_full_stop);
+    RUN_TEST(test_sta_missing_stop_then_start_failure_recovers_while_radio_is_off);
     RUN_TEST(test_sta_deadline_uses_locked_dhcp_fact_after_earlier_empty_live_read);
     RUN_TEST(test_ntp_late_packets_leave_timeout_and_send_failure_preserves_confirmed_time);
     RUN_TEST(test_ntp_cleanup_survives_cancel_and_full_queue_without_double_release);

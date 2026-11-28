@@ -187,6 +187,19 @@ void StationRecovery::begin(core::MonotonicMs now, bool stopAlreadyFailed) {
     delay_ = stopAlreadyFailed;
 }
 
+bool StationRecovery::stationWorkReady(StationLink& link, bool running,
+                                       std::optional<core::MonotonicMs> lifecycleAttempt, core::MonotonicMs now) {
+    // 启动失败也可能仍在等待上一次 STA_STOP。
+    if (link.waiting()) {
+        if (lifecycleAttempt && overdue(now, *lifecycleAttempt)) {
+            link.isolate();
+            begin(now);
+        }
+        return false;
+    }
+    return running;
+}
+
 bool StationRecovery::overdue(core::MonotonicMs now, core::MonotonicMs since) {
     return now < since || now - since >= lifecycleWait;
 }

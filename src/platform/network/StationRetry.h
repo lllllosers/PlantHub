@@ -64,6 +64,8 @@ private:
 class StationRecovery {
 public:
     void begin(core::MonotonicMs now, bool stopAlreadyFailed = false);
+    bool stationWorkReady(StationLink& link, bool running,
+                          std::optional<core::MonotonicMs> lifecycleAttempt, core::MonotonicMs now);
     bool active() const { return phase_ != Phase::Idle; }
     bool faulted() const { return phase_ == Phase::Fault; }
     static bool overdue(core::MonotonicMs now, core::MonotonicMs since);
