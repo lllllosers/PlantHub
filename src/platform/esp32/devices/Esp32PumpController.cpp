@@ -4,20 +4,31 @@
 #include <esp_attr.h>
 #include <esp_intr_alloc.h>
 #include <esp_private/periph_ctrl.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <hal/gpio_ll.h>
 #include <hal/timer_ll.h>
 #include <soc/interrupts.h>
 #include <soc/rtc.h>
 
-namespace planthub::platform {
+#include <atomic>
+
 namespace {
+
+using planthub::platform::Esp32PumpController;
+using planthub::platform::PumpPolarity;
 
 // S3 的 FreeRTOS 系统节拍使用 SYSTIMER。固件保留 TG1/T1 给泵控看门截止。
 constexpr auto timerIndex = 1;
 constexpr auto alarmMask = TIMER_LL_EVENT_ALARM(timerIndex);
-constexpr auto gpioMask = (std::uint32_t{1} << board::pumpGpios[0]) | (std::uint32_t{1} << board::pumpGpios[1]);
-static_assert(board::pumpGpios.size() == 2 && board::pumpGpios[0] < 32 && board::pumpGpios[1] < 32);
+constexpr auto gpioMask = (std::uint32_t{1} << planthub::board::pumpGpios[0]) |
+                          (std::uint32_t{1} << planthub::board::pumpGpios[1]);
+static_assert(planthub::board::pumpGpios.size() == 2 &&
+              planthub::board::pumpGpios[0] < 32 && planthub::board::pumpGpios[1] < 32);
+static_assert(sizeof(PumpPolarity) == sizeof(std::uint32_t));
+// 单次写入对齐的字，先公布极性再启用输出。panic 读时对端已停核。
+alignas(std::uint32_t) DRAM_ATTR volatile PumpPolarity panicPolarity = PumpPolarity::Unconfirmed;
+std::atomic<Esp32PumpController*> restartOwner{nullptr};
 
 __attribute__((always_inline)) inline void switchOff(PumpPolarity polarity) {
     if (polarity == PumpPolarity::ActiveLow) {
@@ -27,11 +38,23 @@ __attribute__((always_inline)) inline void switchOff(PumpPolarity polarity) {
     }
 }
 
-core::MonotonicMs asMilliseconds(std::int64_t micros) {
-    return micros >= 0 ? static_cast<core::MonotonicMs>(micros) / 1'000 : 0;
+planthub::core::MonotonicMs asMilliseconds(std::int64_t micros) {
+    return micros >= 0 ? static_cast<planthub::core::MonotonicMs>(micros) / 1'000 : 0;
 }
 
 }  // namespace
+
+// 固定 ESP-IDF 仅从 panic 派发路径调用此入口，当时对端已停核。
+extern "C" void __real_esp_ipc_isr_stall_abort();
+extern "C" void IRAM_ATTR __wrap_esp_ipc_isr_stall_abort() {
+    const auto polarity = panicPolarity;
+    if (polarity == PumpPolarity::ActiveLow || polarity == PumpPolarity::ActiveHigh) {
+        switchOff(polarity);
+    }
+    __real_esp_ipc_isr_stall_abort();
+}
+
+namespace planthub::platform {
 
 bool Esp32PumpController::begin() {
     return task_ || xTaskCreatePinnedToCore(runTask, "ph-pump", 4096, this, configMAX_PRIORITIES - 3, &task_, 1) == pdPASS;
@@ -49,7 +72,7 @@ void Esp32PumpController::start(const core::StartPermit& permit) {
 
 void Esp32PumpController::priorityStop(core::StopRequest request) {
     portENTER_CRITICAL(&exchangeLock_);
-    execution_.priorityStop(request);
+    execution_.priorityStop(request, [this] { cutPriorityOutput(); });
     portEXIT_CRITICAL(&exchangeLock_);
     if (task_) {
         xTaskNotifyGive(task_);
@@ -98,13 +121,35 @@ bool Esp32PumpController::initializeOutputs() {
                        cutoffIsr, this, nullptr) != ESP_OK) {
         return false;
     }
+    restartOwner.store(this, std::memory_order_release);
+    if (esp_register_shutdown_handler(prepareRestart) != ESP_OK) {
+        return false;
+    }
     switchOff(polarity_);  // 先写关闭电平，再启用 GPIO 输出。
+    panicPolarity = polarity_;
+    asm volatile("memw" ::: "memory");
     pins.mode = GPIO_MODE_OUTPUT;
     if (gpio_config(&pins) != ESP_OK) {
         return false;
     }
     timer_ll_enable_intr(&TIMERG1, alarmMask, true);
     return true;
+}
+
+void Esp32PumpController::prepareRestart() {
+    auto& controller = *restartOwner.load(std::memory_order_acquire);
+    portENTER_CRITICAL(&controller.exchangeLock_);
+    controller.restarting_ = true;
+    controller.execution_.priorityStop({0, core::StopReason::Interrupted},
+                                       [&] { controller.cutPriorityOutput(); });
+    portEXIT_CRITICAL(&controller.exchangeLock_);
+}
+
+void IRAM_ATTR __attribute__((noinline)) Esp32PumpController::cutPriorityOutput() {
+    if (polarity_ != PumpPolarity::Unconfirmed) {
+        switchOff(polarity_);
+        priorityOffUs_ = esp_timer_get_time();
+    }
 }
 
 void Esp32PumpController::runTask(void* context) {
@@ -138,7 +183,7 @@ core::MonotonicMs Esp32PumpController::monotonicMs() const {
 
 std::optional<core::MonotonicMs> Esp32PumpController::start(core::LogicalChannel channel,
                                                            core::MonotonicMs deadline) {
-    if (polarity_ == PumpPolarity::Unconfirmed ||
+    if (restarting_ || polarity_ == PumpPolarity::Unconfirmed ||
         deadline > std::numeric_limits<std::int64_t>::max() / 1'000) {
         return {};
     }
@@ -167,8 +212,11 @@ core::MonotonicMs Esp32PumpController::stop() {
         return monotonicMs();
     }
     switchOff(polarity_);
-    const auto stoppedAt = cutoffUs_ < 0 ? esp_timer_get_time() : cutoffUs_;
-    cutoffUs_ = -1;
+    auto stoppedAt = firstPumpCut(cutoffUs_, priorityOffUs_);
+    if (stoppedAt < 0) {
+        stoppedAt = esp_timer_get_time();
+    }
+    cutoffUs_ = priorityOffUs_ = -1;
     timer_ll_enable_alarm(&TIMERG1, timerIndex, false);
     timer_ll_enable_counter(&TIMERG1, timerIndex, false);
     timer_ll_clear_intr_status(&TIMERG1, alarmMask);

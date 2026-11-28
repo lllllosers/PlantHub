@@ -10,7 +10,7 @@ namespace planthub::platform {
 
 enum class PumpPolarity { Unconfirmed, ActiveLow, ActiveHigh };
 
-// 单实例、固件全寿命。普通服务只交换许可及反馈，GPIO 由任务和同核截止中断控制。
+// 单实例、固件全寿命。启动只由任务控制，截止中断和优先停止均可直接关输出。
 class Esp32PumpController final : public application::PumpController {
 public:
     Esp32PumpController(PumpPolarity polarity, const application::Clock& clock)
@@ -28,6 +28,8 @@ private:
     friend class PumpExecution;
     static void runTask(void* context);
     static void cutoffIsr(void* context);
+    static void prepareRestart();
+    void cutPriorityOutput();
     bool initializeOutputs();
     void run();
 
@@ -41,6 +43,8 @@ private:
     TaskHandle_t task_ = nullptr;
     mutable portMUX_TYPE exchangeLock_ = portMUX_INITIALIZER_UNLOCKED;
     PumpExecution execution_{board::pumpGpios.size()};
+    bool restarting_ = false;
+    std::int64_t priorityOffUs_ = -1;  // 仅在 exchangeLock_ 内访问。
     // 仅同核任务（临界区内）与截止中断访问，位于内部 RAM。
     volatile std::int64_t cutoffUs_ = -1;
 };

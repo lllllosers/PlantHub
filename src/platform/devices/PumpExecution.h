@@ -7,6 +7,14 @@
 
 namespace planthub::platform {
 
+// 负数表示该路径尚无关停时刻，已有两种证据时保留更早的实际关停。
+inline std::int64_t firstPumpCut(std::int64_t deadlineCut, std::int64_t priorityCut) {
+    if (deadlineCut < 0) {
+        return priorityCut;
+    }
+    return priorityCut < 0 ? deadlineCut : std::min(deadlineCut, priorityCut);
+}
+
 // ESP32 适配器串行访问此状态。定时中断只切断设备输出并记录实际时刻。
 class PumpExecution {
 public:
@@ -29,10 +37,16 @@ public:
         return true;
     }
 
-    void priorityStop(core::StopRequest request) {
+    template <typename CutOutput>
+    void priorityStop(core::StopRequest request, CutOutput cutOutput) {
+        const auto matches = [&](core::ExecutionId id) { return !request.executionId || request.executionId == id; };
+        const bool active = active_ && matches(active_->permit.plan.executionId);
+        if (active && !stop_) {
+            // 与启动共用串行化边界。先关输出，再发布已受理的停止。
+            cutOutput();
+        }
         revokedThrough_ = std::max(revokedThrough_, request.executionId);
-        if (!request.executionId || (pending_ && pending_->permit.plan.executionId == request.executionId) ||
-            (active_ && active_->permit.plan.executionId == request.executionId)) {
+        if (!request.executionId || active || (pending_ && matches(pending_->permit.plan.executionId))) {
             stop_ = true;
         }
     }

@@ -113,6 +113,8 @@ struct SimulatedOutputs {
     bool enabled = true;
     std::optional<LogicalChannel> channel;
     std::optional<MonotonicMs> cutAt;
+    std::int64_t priorityCut = -1;
+    unsigned priorityCuts = 0;
     MonotonicMs deadline = 0;
     unsigned starts = 0;
 
@@ -128,12 +130,20 @@ struct SimulatedOutputs {
         ++starts;
         return clock.ms;
     }
+    void cutPriorityOutput() {
+        channel.reset();
+        priorityCut = clock.ms;
+        ++priorityCuts;
+    }
     MonotonicMs stop() {
         channel.reset();
-        return std::exchange(cutAt, {}).value_or(clock.ms);
+        const auto alarm = cutAt ? static_cast<std::int64_t>(*cutAt) : -1;
+        cutAt.reset();
+        const auto first = firstPumpCut(alarm, std::exchange(priorityCut, -1));
+        return first < 0 ? clock.ms : static_cast<MonotonicMs>(first);
     }
     void interrupt(MonotonicMs at) {
-        TEST_ASSERT_TRUE(channel.has_value());
+        TEST_ASSERT_TRUE(channel || priorityCut >= 0);
         channel.reset();
         cutAt = at;
     }
@@ -155,7 +165,8 @@ void test_permits_are_single_use_and_priority_stop_revokes_pending_or_running_ou
     execution.ready(true);
     TEST_ASSERT_TRUE(execution.submit(permit(1, 1, clock.ms), clock.now()));
     TEST_ASSERT_FALSE(execution.submit(permit(2, 2, clock.ms), clock.now()));
-    execution.priorityStop({1, StopReason::Manual});
+    execution.priorityStop({1, StopReason::Manual}, [&] { outputs.cutPriorityOutput(); });
+    TEST_ASSERT_EQUAL_UINT(0, outputs.priorityCuts);
     execution.service(outputs);
     TEST_ASSERT_EQUAL_UINT(0, outputs.starts);
     TEST_ASSERT_TRUE(std::get<PumpStopped>(*execution.pollEvent()).evidence == StopEvidence::NeverStarted);
@@ -168,16 +179,53 @@ void test_permits_are_single_use_and_priority_stop_revokes_pending_or_running_ou
     TEST_ASSERT_FALSE(execution.verifiedOff());
     TEST_ASSERT_TRUE(std::holds_alternative<PumpStarted>(*execution.pollEvent()));
     clock.ms += 20;
-    execution.priorityStop({2, StopReason::Manual});
-    execution.service(outputs);
+    execution.priorityStop({2, StopReason::Manual}, [&] { outputs.cutPriorityOutput(); });
     TEST_ASSERT_TRUE(outputs.channel.has_value());
-    execution.priorityStop({0, StopReason::Manual});
+    execution.priorityStop({0, StopReason::Manual}, [&] { outputs.cutPriorityOutput(); });
+    TEST_ASSERT_FALSE(outputs.channel.has_value());  // 泵控任务尚未运行。
+    TEST_ASSERT_FALSE(execution.verifiedOff());
+    TEST_ASSERT_EQUAL_UINT(1, outputs.priorityCuts);
+    clock.ms += 10'000;
+    TEST_ASSERT_FALSE(execution.submit(permit(3, 2, clock.ms), clock.now()));
     execution.service(outputs);
-    TEST_ASSERT_FALSE(outputs.channel.has_value());
     TEST_ASSERT_TRUE(execution.verifiedOff());
     const auto stopped = std::get<PumpStopped>(*execution.pollEvent());
     TEST_ASSERT_EQUAL_UINT64(3, stopped.executionId);
     TEST_ASSERT_EQUAL_UINT32(20, *stopped.durationMs);
+}
+
+void test_priority_and_deadline_cuts_keep_first_evidence_and_one_terminal_event() {
+    for (const bool deadlineFirst : {false, true}) {
+        simulation::TestClock clock;
+        SimulatedOutputs outputs{clock};
+        PumpExecution execution{2};
+        execution.ready(true);
+        const auto plan = permit(1, 1, clock.ms);
+        TEST_ASSERT_TRUE(execution.submit(plan, clock.now()));
+        execution.service(outputs);
+        if (deadlineFirst) {
+            outputs.interrupt(plan.plannedStopMs);
+            clock.ms = plan.plannedStopMs + 2;
+        } else {
+            clock.ms = plan.plannedStopMs - 2;
+        }
+        const auto first = deadlineFirst ? plan.plannedStopMs : clock.ms;
+        execution.priorityStop({1, StopReason::Manual}, [&] { outputs.cutPriorityOutput(); });
+        TEST_ASSERT_FALSE(outputs.channel.has_value());
+        if (!deadlineFirst) {
+            outputs.interrupt(plan.plannedStopMs);
+        }
+        clock.ms = plan.hardStopMs + 5'000;
+        execution.priorityStop({0, StopReason::Manual}, [&] { outputs.cutPriorityOutput(); });
+        TEST_ASSERT_EQUAL_UINT(1, outputs.priorityCuts);
+        execution.service(outputs);
+        TEST_ASSERT_TRUE(std::holds_alternative<PumpStarted>(*execution.pollEvent()));
+        const auto stopped = std::get<PumpStopped>(*execution.pollEvent());
+        TEST_ASSERT_TRUE(stopped.evidence == StopEvidence::Measured);
+        TEST_ASSERT_EQUAL_UINT64(first, stopped.stoppedAtMs);
+        TEST_ASSERT_FALSE(execution.pollEvent().has_value());
+        TEST_ASSERT_TRUE(execution.verifiedOff());
+    }
 }
 
 void test_cutoff_feedback_uses_interrupt_time_when_tasks_cannot_run() {
@@ -246,7 +294,9 @@ void test_disabled_and_expired_outputs_never_start_and_clock_fault_stops_active_
 struct SimulatedController final : PumpController {
     explicit SimulatedController(simulation::TestClock& clock) : outputs{clock} {}
     void start(const StartPermit& plan) override { TEST_ASSERT_TRUE(execution.submit(plan, outputs.clock.now())); }
-    void priorityStop(StopRequest request) override { execution.priorityStop(request); }
+    void priorityStop(StopRequest request) override {
+        execution.priorityStop(request, [&] { outputs.cutPriorityOutput(); });
+    }
     bool allPumpsVerifiedOff() const override { return execution.verifiedOff(); }
     std::optional<PumpEvent> pollEvent() override { return execution.pollEvent(); }
     PumpExecution execution{2};
@@ -318,6 +368,7 @@ int main() {
     RUN_TEST(test_ads1115_uses_board_inputs_and_rejects_failed_or_invalid_conversions);
     RUN_TEST(test_sht31_checks_both_crcs_and_keeps_real_zero_humidity);
     RUN_TEST(test_permits_are_single_use_and_priority_stop_revokes_pending_or_running_output);
+    RUN_TEST(test_priority_and_deadline_cuts_keep_first_evidence_and_one_terminal_event);
     RUN_TEST(test_cutoff_feedback_uses_interrupt_time_when_tasks_cannot_run);
     RUN_TEST(test_disabled_and_expired_outputs_never_start_and_clock_fault_stops_active_output);
     RUN_TEST(test_scheduler_waits_for_pump_then_recovers_authorized_seed_and_waters_both_channels);
