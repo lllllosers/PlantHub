@@ -25,8 +25,9 @@ public:
     void observeMonotonic(core::MonotonicMs now);
     bool acceptNtp(core::MonotonicMs now, NtpObservation reply);
     void noReply() { lastAttempt_ = SyncOutcome::NoReply; }
-    core::ClockSample sample(core::MonotonicMs now) const;
-    UtcStatus status(core::MonotonicMs now) const;
+    core::ClockSample sample(core::MonotonicMs now);
+    UtcStatus status(core::MonotonicMs now);
+    void rejected() { lastAttempt_ = SyncOutcome::Rejected; }
     std::optional<core::ClockSample> takeConfirmation(core::MonotonicMs now);
 
 private:

@@ -1,44 +1,131 @@
 #include "platform/esp32/network/Esp32Clock.h"
+#include "platform/network/NtpRequest.h"
 
-#include <esp_netif_sntp.h>
+#include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
+#include <lwip/dns.h>
+#include <lwip/tcpip.h>
+#include <lwip/udp.h>
 
 #include <limits>
-#include <utility>
 
 namespace planthub::platform {
 namespace {
 
 using core::MonotonicMs;
-constexpr MonotonicMs replyTimeout = 20'000;
 constexpr MonotonicMs shortInterval = 30'000;
 constexpr MonotonicMs normalInterval = 3'600'000;
+constexpr char timeServer[] = "pool.ntp.org";
 
-// lwIP 回调只复制固定大小样本，平台服务负责验证和应用。
-portMUX_TYPE replyLock = portMUX_INITIALIZER_UNLOCKED;
-std::optional<NtpObservation> pendingReply;
+// 邮箱仅保存当前请求。DNS 参数按值携带请求号，不引用设备对象。
+portMUX_TYPE exchangeLock = portMUX_INITIALIZER_UNLOCKED;
+NtpExchange exchange;
+std::uint32_t sequence = 0;
 
-std::optional<NtpObservation> takeReply() {
-    portENTER_CRITICAL(&replyLock);
-    const auto reply = std::exchange(pendingReply, std::nullopt);
-    portEXIT_CRITICAL(&replyLock);
-    return reply;
+// 仅由 lwIP TCP/IP 任务操作。
+udp_pcb* socket = nullptr;
+std::uint32_t socketOwner = 0;
+NtpRequest request{};
+
+void closeSocket() {
+    if (socket) {
+        udp_remove(socket);
+        socket = nullptr;
+    }
+    socketOwner = 0;
 }
 
-void receiveSync(struct timeval* time) {
-    if (!time) {
+void closeInactive(void*) {
+    portENTER_CRITICAL(&exchangeLock);
+    const bool inactive = socketOwner != exchange.id;
+    portEXIT_CRITICAL(&exchangeLock);
+    if (inactive) {
+        closeSocket();
+    }
+}
+
+void markSendFailure(std::uint32_t id) {
+    portENTER_CRITICAL(&exchangeLock);
+    exchange.sendFailed(id);
+    portEXIT_CRITICAL(&exchangeLock);
+}
+
+void receivePacket(void*, udp_pcb*, pbuf* packet, const ip_addr_t* source, u16_t port) {
+    portENTER_CRITICAL(&exchangeLock);
+    const auto receivedAt = Esp32Clock::monotonicMs();
+    bool complete = false;
+    if (exchange.owns(socketOwner) && !exchange.reply && source && IP_IS_V4(source)) {
+        NtpPacket bytes{};
+        pbuf_copy_partial(packet, bytes.data(), bytes.size(), 0);
+        NtpObservation observation{};
+        const auto result = request.receive(ip4_addr_get_u32(ip_2_ip4(source)), port, receivedAt,
+                                            bytes, packet->tot_len, observation);
+        complete = exchange.record(socketOwner, result, observation);
+    }
+    portEXIT_CRITICAL(&exchangeLock);
+    pbuf_free(packet);
+    if (complete) {
+        closeSocket();
+    }
+}
+
+void sendQuery(const char*, const ip_addr_t* server, void* argument) {
+    const auto id = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(argument));
+    portENTER_CRITICAL(&exchangeLock);
+    const auto current = exchange.id;
+    const auto opened = exchange.openedAt;
+    portEXIT_CRITICAL(&exchangeLock);
+    if (id != current) {
         return;
     }
-    const auto stamp = Esp32Clock::monotonicMs();
-    const bool representable = time->tv_sec > 0 &&
-        time->tv_sec < std::numeric_limits<std::int64_t>::max() / 1'000 &&
-        time->tv_usec >= 0 && time->tv_usec < 1'000'000;
-    const auto millis = representable ? static_cast<std::int64_t>(time->tv_sec) * 1'000 + time->tv_usec / 1'000 : 0;
-    portENTER_CRITICAL(&replyLock);
-    pendingReply = NtpObservation{stamp, millis};
-    portEXIT_CRITICAL(&replyLock);
+    const auto now = Esp32Clock::monotonicMs();
+    if (!server || !IP_IS_V4(server) || now < opened || now - opened >= ntpTimeoutMs) {
+        markSendFailure(id);
+        return;
+    }
+    socket = udp_new_ip_type(IPADDR_TYPE_V4);
+    socketOwner = id;
+    if (!socket || udp_bind(socket, IP4_ADDR_ANY, 0) != ERR_OK) {
+        closeSocket();
+        markSendFailure(id);
+        return;
+    }
+    // 低 32 位在本启动周期唯一，高 32 位使用射频运行时的随机值。
+    request = {ip4_addr_get_u32(ip_2_ip4(server)), (std::uint64_t{esp_random()} << 32) | id,
+               opened, Esp32Clock::monotonicMs()};
+    const auto bytes = request.packet();
+    auto* packet = pbuf_alloc(PBUF_TRANSPORT, bytes.size(), PBUF_RAM);
+    udp_recv(socket, receivePacket, nullptr);
+    const bool sent = request.sentAt >= opened && request.sentAt - opened < ntpTimeoutMs &&
+                      packet && pbuf_take(packet, bytes.data(), bytes.size()) == ERR_OK &&
+                      udp_sendto(socket, packet, server, 123) == ERR_OK;
+    if (packet) {
+        pbuf_free(packet);
+    }
+    if (!sent) {
+        closeSocket();
+        markSendFailure(id);
+    }
+}
+
+void resolveServer(void* argument) {
+    closeInactive(nullptr);
+    const auto id = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(argument));
+    portENTER_CRITICAL(&exchangeLock);
+    const bool current = exchange.owns(id);
+    portEXIT_CRITICAL(&exchangeLock);
+    if (!current) {
+        return;
+    }
+    ip_addr_t server{};
+    const auto result = dns_gethostbyname_addrtype(timeServer, &server, sendQuery, argument, LWIP_DNS_ADDRTYPE_IPV4);
+    if (result == ERR_OK) {
+        sendQuery(timeServer, &server, argument);
+    } else if (result != ERR_INPROGRESS) {
+        markSendFailure(id);
+    }
 }
 
 }  // namespace
@@ -66,16 +153,19 @@ std::optional<core::ClockSample> Esp32Clock::takeUtcConfirmation() {
 
 void Esp32Clock::stopSntp() {
     if (active_) {
-        esp_netif_sntp_deinit();
-        active_ = false;
-        takeReply();
+        portENTER_CRITICAL(&exchangeLock);
+        exchange = {};
+        portEXIT_CRITICAL(&exchangeLock);
+        active_ = 0;
+        // 队列满也先吊销归属。下一次 lwIP 请求开始前仍会回收旧 PCB。
+        tcpip_try_callback(closeInactive, nullptr);
     }
 }
 
 void Esp32Clock::service(bool stationReady) {
     const auto now = monotonicMs();
-    utc_.observeMonotonic(now);
     if (!stationReady || utc_.status(now).trust == UtcTrust::TimerFault) {
+        utc_.observeMonotonic(now);
         if (active_) {
             stopSntp();
             utc_.noReply();
@@ -85,28 +175,41 @@ void Esp32Clock::service(bool stationReady) {
     }
 
     if (active_) {
-        if (const auto reply = takeReply()) {
-            // 回调可能在本轮采样之后到达，用新单调时刻消费。
-            const bool accepted = utc_.acceptNtp(monotonicMs(), *reply);
-            stopSntp();
-            interval_ = accepted ? normalInterval : shortInterval;
-        } else if (now - *lastRequest_ >= replyTimeout) {
-            stopSntp();
+        portENTER_CRITICAL(&exchangeLock);
+        const auto result = exchange;
+        const bool finished = result.finished(now);
+        if (finished) {
+            exchange.id = 0;
+        }
+        portEXIT_CRITICAL(&exchangeLock);
+        if (!finished) {
+            return;
+        }
+        stopSntp();
+        interval_ = shortInterval;
+        if (result.reply) {
+            if (utc_.acceptNtp(monotonicMs(), *result.reply)) {
+                interval_ = normalInterval;
+            }
+        } else if (result.rejected) {
+            utc_.rejected();
+        } else {
             utc_.noReply();
-            interval_ = shortInterval;
         }
         return;
     }
 
-    if (lastRequest_ && now - *lastRequest_ < interval_) {
+    if ((lastRequest_ && now - *lastRequest_ < interval_) ||
+        sequence == std::numeric_limits<std::uint32_t>::max()) {
         return;
     }
     lastRequest_ = now;
-    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-    config.wait_for_sync = false;
-    config.sync_cb = receiveSync;
-    active_ = esp_netif_sntp_init(&config) == ESP_OK;
-    if (!active_) {
+    active_ = ++sequence;
+    portENTER_CRITICAL(&exchangeLock);
+    exchange = {active_, now, {}, false, false};
+    portEXIT_CRITICAL(&exchangeLock);
+    if (tcpip_try_callback(resolveServer, reinterpret_cast<void*>(static_cast<std::uintptr_t>(active_))) != ERR_OK) {
+        stopSntp();
         utc_.noReply();
         interval_ = shortInterval;
     }

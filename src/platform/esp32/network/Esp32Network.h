@@ -6,7 +6,8 @@
 #include <esp_netif.h>
 #include <esp_wifi.h>
 
-#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
 
 namespace planthub::platform {
 
@@ -17,6 +18,7 @@ struct NetworkStatus {
     bool provisioning;
     std::optional<esp_netif_ip_info_t> stationIPv4;
     std::optional<esp_netif_ip_info_t> provisioningIPv4;
+    bool provisioningCloseFailed;
 };
 
 enum class StationConfigResult { Invalid, Unavailable, SaveFailed, SavedOffline, Applied };
@@ -35,30 +37,39 @@ public:
 
     // 仅供已授权的配网调用方使用。STA 凭据由 Wi-Fi 驱动的 NVS 配置持久化。
     StationConfigResult configureStation(std::string_view ssid, std::string_view secret, core::MonotonicMs now);
-    bool startProvisioning(std::string_view ssid, std::string_view secret, core::MonotonicMs now);
+    // 调用方只为新授权分配严格递增的编号。同一授权重试必须复用原编号。
+    bool startProvisioning(std::uint64_t authorization, std::string_view ssid, std::string_view secret,
+                           core::MonotonicMs now);
     bool stopProvisioning(core::MonotonicMs now);
 
 private:
     bool startRadio(core::MonotonicMs now);
     bool stopRadio();
+    bool setStationEnabled(bool enabled, core::MonotonicMs now);
     void release();
     std::optional<esp_netif_ip_info_t> stationIPv4() const;
+    std::optional<core::MonotonicMs> stationAddressAt() const;
     static void receiveEvent(void* context, esp_event_base_t base, std::int32_t event, void* data);
 
     esp_netif_t* sta_ = nullptr;
     esp_netif_t* ap_ = nullptr;
     esp_event_handler_instance_t wifiEvents_ = nullptr;
-    esp_event_handler_instance_t ipEvents_ = nullptr;
-    std::atomic<bool> addressReady_{false};
+    void* staLwip_ = nullptr;
+    mutable portMUX_TYPE linkLock_ = portMUX_INITIALIZER_UNLOCKED;
+    StationLink link_;
+    bool stationEnabled_ = false;
+    bool stationStopRequired_ = false;
+    std::optional<core::MonotonicMs> lifecycleAttempt_;
+    bool lifecycleLate_ = false;
     bool driverOwned_ = false;
     bool initialized_ = false;
     bool running_ = false;
     bool configured_ = false;
     StationRetry retry_;
     std::optional<wifi_config_t> provisioning_;
-    core::MonotonicMs provisioningStarted_ = 0;
+    ProvisioningWindow window_;
     std::optional<core::MonotonicMs> closeAttempt_;
-    bool closeOnConnect_ = false;
+    bool closeFailed_ = false;
 };
 
 }  // namespace planthub::platform

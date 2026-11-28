@@ -24,10 +24,10 @@ public:
 private:
     void stopSntp();
 
-    UtcClock utc_;
+    mutable UtcClock utc_;
     std::optional<core::MonotonicMs> lastRequest_;
     core::MonotonicMs interval_ = 0;
-    bool active_ = false;
+    std::uint32_t active_ = 0;
 };
 
 }  // namespace planthub::platform

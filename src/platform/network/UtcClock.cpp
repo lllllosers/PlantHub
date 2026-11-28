@@ -46,6 +46,7 @@ bool UtcClock::acceptNtp(MonotonicMs now, NtpObservation reply) {
     observeMonotonic(now);
     if (trust_ == UtcTrust::TimerFault || reply.monotonicMs > now ||
         now - reply.monotonicMs > maximumReplyAge || (lastReply_ && reply.monotonicMs <= *lastReply_)) {
+        rejected();
         return false;
     }
     lastReply_ = reply.monotonicMs;
@@ -64,6 +65,7 @@ bool UtcClock::acceptNtp(MonotonicMs now, NtpObservation reply) {
     }
     if (trust_ == UtcTrust::Rechecking) {
         if (suspect_ && agrees(*suspect_, reply) && reply.monotonicMs - suspect_->monotonicMs < verificationMinGap) {
+            rejected();
             return false;
         }
         if (!suspect_ || !agrees(*suspect_, reply) || reply.monotonicMs - suspect_->monotonicMs > verificationMaxGap) {
@@ -93,17 +95,16 @@ bool UtcClock::acceptNtp(MonotonicMs now, NtpObservation reply) {
     return true;
 }
 
-core::ClockSample UtcClock::sample(MonotonicMs now) const {
-    const auto utc = reference_ && (!latest_ || now >= *latest_) ? project(*reference_, now) : std::nullopt;
+core::ClockSample UtcClock::sample(MonotonicMs now) {
+    observeMonotonic(now);
+    const auto utc = reference_ ? project(*reference_, now) : std::nullopt;
     return {now, utc ? std::optional{std::max(*utc, utcFloor_.value_or(*utc)) / 1'000} : std::nullopt};
 }
 
-UtcStatus UtcClock::status(MonotonicMs now) const {
+UtcStatus UtcClock::status(MonotonicMs now) {
     const auto current = sample(now);
     auto trust = trust_;
-    if (latest_ && now < *latest_) {
-        trust = UtcTrust::TimerFault;
-    } else if (trust == UtcTrust::Confirmed && !current.utc) {
+    if (trust == UtcTrust::Confirmed && !current.utc) {
         trust = UtcTrust::Rechecking;
     }
     return {trust, current.utc && now - continuousSince_ >= core::clockConfirmationMs,
@@ -111,11 +112,11 @@ UtcStatus UtcClock::status(MonotonicMs now) const {
 }
 
 std::optional<core::ClockSample> UtcClock::takeConfirmation(MonotonicMs now) {
+    const auto current = sample(now);
     if (!confirmationPending_) {
         return {};
     }
     confirmationPending_ = false;
-    const auto current = sample(now);
     if (!current.utc || now < lastSuccess_->monotonicMs || now - lastSuccess_->monotonicMs > maximumReplyAge) {
         return {};
     }

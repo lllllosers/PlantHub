@@ -51,7 +51,11 @@ void StationRetry::waitForRetry(core::MonotonicMs now, StationIssue issue) {
     nextBackoff_ = std::min(nextBackoff_ * 2, maxBackoff);
 }
 
-StationAction StationRetry::poll(core::MonotonicMs now, bool hasAddress) {
+bool StationRetry::ready(core::MonotonicMs now) const {
+    return state_ == StationState::Waiting && now >= lastPoll_ && now >= since_ && now - since_ >= wait_;
+}
+
+StationAction StationRetry::poll(core::MonotonicMs now, std::optional<core::MonotonicMs> addressAt) {
     if (state_ == StationState::SetupRequired || now < lastPoll_) {
         return StationAction::None;
     }
@@ -59,14 +63,14 @@ StationAction StationRetry::poll(core::MonotonicMs now, bool hasAddress) {
 
     switch (state_) {
         case StationState::Waiting:
-            if (now - since_ >= wait_) {
+            if (ready(now)) {
                 state_ = StationState::Connecting;
                 since_ = now;
                 return StationAction::Connect;
             }
             break;
         case StationState::Connecting:
-            if (hasAddress) {
+            if (addressAt && *addressAt >= since_ && *addressAt <= now && *addressAt - since_ < connectTimeout) {
                 state_ = StationState::Online;
                 nextBackoff_ = minBackoff;
                 issue_ = StationIssue::None;
@@ -76,7 +80,7 @@ StationAction StationRetry::poll(core::MonotonicMs now, bool hasAddress) {
             }
             break;
         case StationState::Online:
-            if (!hasAddress) {
+            if (!addressAt) {
                 waitForRetry(now, StationIssue::LinkLost);
                 return StationAction::Disconnect;
             }
@@ -85,6 +89,111 @@ StationAction StationRetry::poll(core::MonotonicMs now, bool hasAddress) {
             break;
     }
     return StationAction::None;
+}
+
+void StationLink::starting() {
+    if (phase_ == Phase::Stopping) {
+        restart_ = true;
+    } else {
+        phase_ = Phase::Starting;
+    }
+}
+
+void StationLink::stopping() {
+    phase_ = Phase::Stopping;
+    restart_ = false;
+    addressAt_.reset();
+}
+
+void StationLink::stopped() {
+    if (phase_ == Phase::Stopping) {
+        phase_ = restart_ ? Phase::Starting : Phase::Off;
+        restart_ = false;
+    }
+}
+
+void StationLink::commandFailed() {
+    phase_ = Phase::Lost;
+    restart_ = false;
+    addressAt_.reset();
+}
+
+void StationLink::startFailed() {
+    restart_ = false;
+    if (phase_ == Phase::Starting) {
+        phase_ = Phase::Off;
+    }
+}
+
+void StationLink::started() {
+    if (phase_ == Phase::Starting) {
+        phase_ = Phase::Ready;
+    }
+}
+
+void StationLink::connect() {
+    if (phase_ == Phase::Ready) {
+        phase_ = Phase::Connecting;
+    }
+}
+
+void StationLink::lost() {
+    if (phase_ == Phase::Connecting) {
+        phase_ = Phase::Lost;
+        addressAt_.reset();
+    }
+}
+
+void StationLink::address(core::MonotonicMs now, bool assigned) {
+    if (phase_ != Phase::Connecting) {
+        return;
+    }
+    if (!assigned) {
+        addressAt_.reset();
+    } else if (!addressAt_) {
+        addressAt_ = now;
+    }
+}
+
+bool StationLink::ready() const {
+    return phase_ == Phase::Ready;
+}
+
+bool StationLink::waiting() const {
+    return phase_ == Phase::Starting || phase_ == Phase::Stopping;
+}
+
+bool StationLink::awaitingStop() const {
+    return phase_ == Phase::Stopping;
+}
+
+void ProvisioningWindow::open(std::uint64_t authorization, core::MonotonicMs now) {
+    authorization_ = authorization;
+    opened_ = now;
+    active_ = true;
+    closing_ = closeOnConnect_ = false;
+    closeFailures_ = 0;
+}
+
+void ProvisioningWindow::closed() {
+    active_ = closing_ = closeOnConnect_ = false;
+}
+
+void ProvisioningWindow::noteCloseFailure() {
+    if (autoClosePending()) {
+        ++closeFailures_;
+    }
+}
+
+bool ProvisioningWindow::usable(core::MonotonicMs now) const {
+    return active_ && !closing_ && now >= opened_ && now - opened_ < 600'000;
+}
+
+bool ProvisioningWindow::shouldClose(core::MonotonicMs now, bool online) {
+    if (!usable(now) || (closeOnConnect_ && online)) {
+        requestClose();
+    }
+    return closing_;
 }
 
 }  // namespace planthub::platform
