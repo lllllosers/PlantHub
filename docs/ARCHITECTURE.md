@@ -91,7 +91,7 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 
 ## REST API 规划
 
-接口使用 `/api/v1/`，API 版本独立于固件版本。HTTP 和 JSON 转换由 Web 层处理。业务及访问约束见[产品规范](PRODUCT_SPEC.md)。Web 层随 M3 实现。
+接口使用 `/api/v1/`，API 版本独立于固件版本。HTTP 和 JSON 转换由 Web 层处理。业务及访问约束见[产品规范](PRODUCT_SPEC.md)。下表包含 M3 的整体接口规划，当前可用接口见[模拟端契约](#m3-a-模拟端契约)。
 
 | 方法 | 路径（相对 `/api/v1`） | 用途 |
 | --- | --- | --- |
@@ -116,6 +116,27 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 - 实现时统一 JSON 字段风格、稳定实体 ID、单位、机器可读错误码和 HTTP 状态码。限制请求体、历史查询范围和分页，按[存储约定](#存储与发布)验证并保存配置。
 - 手动及分组请求使用唯一请求 ID，HTTP `202` 表示已受理。重试须复用原 ID 和原剂量内容，分组使用首次提交的分组 ID 和有序剂量列表。相同内容返回原请求状态或结果，内容冲突拒绝。自动重试限于[请求凭据保留期](PRODUCT_SPEC.md#灌溉规则)，期限外应由用户确认后创建新请求。
 - 配置和控制接口遵循[访问规范](PRODUCT_SPEC.md#访问与首版范围)。业务 API 禁止返回真实 Wi-Fi 密码，并仅开放用户业务配置。物理引脚和设备地址由 `BoardProfile` 管理。
+
+### M3-A 模拟端契约
+
+`simulator/` 组装同一 Core 和 Application，使用 Winsock 回环 HTTP、模拟采集和虚拟泵。Windows UTC 在进程启动时取样，后续随 `steady_clock` 推进。模拟端无时间倍速和改时入口。泵只生成内存事件，事件时刻遵从许可的单调截止时间和优先停止。核心快照复用 PHCF、PHRT，使用独占运行目录、同目录临时文件、刷新和原子替换。首次初始化先写入授权种子，再提供两盆示例配置，Application 完成初始化及日期记账。Windows 模拟器直接提供唯一的 `frontend/` 资源。ESP32 Web 装配及设备认证随后续阶段接入。
+
+| 方法及路径 | 主要响应和操作 |
+| --- | --- |
+| GET `/status` | `mode`、`bootStatus`、`utcSeconds`、`todayUsedMl`、`automaticConfigured`、`dashboardRefreshMs`。今日用量来自当前额度日已可靠持久化的账本，无可用账本时为 `null`。模拟端还返回 `simulatorPid` 供启停脚本核对。 |
+| GET `/monitoring/latest` | `soil` 为土壤读数数组，`air` 为空或空气读数。字段包含采样 UTC 秒、`status`、土壤 `rawAdcCounts` 和 `relativeMoisturePercent`，或空气 `temperatureC`、`humidityPercent` 和 `vpdKPa`。 |
+| GET `/plants`、`/zones` | 配置数组，含逻辑通道、标定、实体关联、额度和分区自动模式。 |
+| POST `/irrigation/requests` | 手动请求体为 `requestId`、`zoneId`、`targetVolumeMl`。新请求受理返回 202，相同请求重试返回 200，原编号换参数返回 409。 |
+| GET `/irrigation/requests?requestId=…` | 查询同一凭据，`stage` 为 `accepted`、`in_progress` 或 `ended`。可靠结算后才返回最终 `result`。找不到凭据时返回 404。 |
+| GET `/irrigation/status` | 当前 `phase`、活动计划、虚拟泵 `remainingMs`、`automaticPaused`、`fault`、停泵确认及保存状态。 |
+| POST `/irrigation/stop`、`/irrigation/resume`、`/irrigation/unlock` | 请求优先停止并暂停自动、恢复自动、或解除故障锁定。请求体为 `{}`。202 后读取执行状态确认结果。 |
+| GET `/history/irrigation` | `records` 按执行 ID 倒序，每页最多 50 条，使用 `nextBeforeExecutionId` 作为 `beforeExecutionId` 查询参数。 |
+| GET、PUT `/settings` | 读取采集、刷新和固定时区等信息。使用 `sampleIntervalMs`、`dashboardRefreshMs` 更新采集和刷新周期。 |
+| GET `/diagnostics` | 配置和关键状态加载结果，以及关键保存和两种历史写入错误。 |
+| GET、PUT `/simulation/sensors` | 仅 Windows 模拟端。输入 `soil1Percent`、`soil2Percent`、`temperatureTenths`、`humidityTenths` 和三路状态 `soil1Status`、`soil2Status`、`airStatus`，状态支持 `success`、`missing`、`failed`。温度与空气湿度输入分别以 0.1 °C 和 0.1% RH 为单位。 |
+| POST `/simulation/shutdown` | 仅 Windows 模拟端。以 `{}` 请求正常进程退出。 |
+
+字段使用 camelCase，枚举与 `error.code` 使用 snake_case。请求和执行 ID 使用十进制字符串，实体 ID 使用数值。未记录的时间或未知估算量保留 `null`，真实零值为 `0`。参数或业务限额不符返回 422，资源忙及故障冲突返回 409，时间、账本或存储不可用返回 503。写接口要求 JSON，单请求体限 4 KiB。Windows 只接受对应回环 Host 及同源 Origin，供本机试用。
 
 ## 已确认的架构决策
 

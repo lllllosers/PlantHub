@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7f2">
+  <title>PlantHub · 家庭智慧灌溉系统</title>
+  <link rel="icon" href="/plant.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="home-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="sprout-icon" viewBox="0 0 24 24"><path d="M12 20v-9m0 4c-5 0-8-3-8-7 5 0 8 2 8 7zm0-3c0-5 3-8 8-8 0 5-3 8-8 8zM8 20h8"/></symbol>
+    <symbol id="drop-icon" viewBox="0 0 24 24"><path d="M12 3C9 7 5 11 5 15a7 7 0 0 0 14 0c0-4-4-8-7-12zm-3 13a3.2 3.2 0 0 0 3 2.5"/></symbol>
+    <symbol id="history-icon" viewBox="0 0 24 24"><path d="M4 4v16h16M7 14l4-4 4 2 5-6m-3 0h3v3"/></symbol>
+    <symbol id="settings-icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="currentColor"/><circle cx="16" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/></symbol>
+    <symbol id="temp-icon" viewBox="0 0 24 24"><path d="M9 14.5V6a3 3 0 1 1 6 0v8.5a5 5 0 1 1-6 0zM12 10v7"/><circle cx="12" cy="17" r="1"/></symbol>
+    <symbol id="air-icon" viewBox="0 0 24 24"><path d="M3 8h13a2 2 0 1 0-2-2M3 12h17M3 16h11a2 2 0 1 1-2 2"/></symbol>
+    <symbol id="stop-icon" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  </svg>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="#home">
+        <span class="brand-mark"><svg><use href="#sprout-icon"></use></svg></span>
+        <span><strong>PlantHub</strong><small>家庭智慧灌溉系统</small></span>
+      </a>
+      <div class="header-actions">
+        <span id="simulation-mark" class="simulation-mark" hidden>模拟模式</span>
+        <span id="connection" class="connection" data-tone="neutral">连接中</span>
+        <button id="stop-all" class="danger" type="button"><svg aria-hidden="true"><use href="#stop-icon"></use></svg>停止灌溉</button>
+      </div>
+    </header>
+    <nav class="navigation" aria-label="主导航">
+      <a href="#home"><svg aria-hidden="true"><use href="#home-icon"></use></svg>首页</a>
+      <a href="#plants"><svg aria-hidden="true"><use href="#sprout-icon"></use></svg>植物</a>
+      <a href="#irrigation"><svg aria-hidden="true"><use href="#drop-icon"></use></svg>灌溉</a>
+      <a href="#history"><svg aria-hidden="true"><use href="#history-icon"></use></svg>历史</a>
+      <a href="#settings"><svg aria-hidden="true"><use href="#settings-icon"></use></svg>设置</a>
+    </nav>
+    <p id="global-feedback" class="feedback" role="status" hidden></p>
+    <main id="page" aria-label="PlantHub 内容"></main>
+    <footer><span>PlantHub</span><span id="footer-mode"></span></footer>
+  </div>
+</body>
+</html>

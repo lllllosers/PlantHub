@@ -42,6 +42,22 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 默认固件不自动授权空白 NVS。项目负责人确认设备从未使用、泵动力电源已断开且批准本次调试后，方可用附加编译宏 `PLANTHUB_COMMISSION_STORAGE` 的专用构建。启动后从本地串口在 30 秒内以 115200 波特提交一行 `PROVISION NEW STORAGE`。固件须先确认泵控输出已禁用，再由存储层判定是否允许记录授权。完成后使用正常构建，原有授权种子支持断电续办。清空 NVS 不构成新设备的证据。
 
+## Windows 模拟器
+
+在项目根目录双击 `Start-PlantHub.bat`。脚本检查 PATH 上已有的 CMake（3.16 及以上）、支持 C++17 的 MinGW-w64 GCC 及 `mingw32-make.exe`，按需编译独立主机目标，服务就绪后打开默认浏览器。默认地址为 `http://127.0.0.1:8080/`。若缺工具，由项目负责人按[工具链](#工具链)准备现有 GCC，并从 [CMake 官网](https://cmake.org/download/)准备 CMake 后加入 PATH。模拟器运行只需要构建后的主机程序及仓库的 `frontend/` 资源。
+
+- 双击 `Stop-PlantHub.bat` 正常退出。运行中关闭会先停虚拟泵并保存结算和自动暂停，再退出。普通空闲关闭保留已保存的自动状态。浏览器关闭后服务继续运行。
+- 默认运行目录为 `data/simulation/`。首次运行在该目录尚不存在时初始化龟背竹与绿萝。两个分区的模拟校准流量均为 600 mL/min，单次限额 150 mL、每日限额 450 mL。分区自动模式默认关闭，模拟采集每 2 秒、首页每 5 秒刷新。可从 40 mL 的手动请求开始体验约 4 秒的运行过程。
+- 业务配置、额度、自动暂停、请求凭据及 CSV 历史保存在运行目录。设置页的模拟输入仅在当前进程生效。模拟历史暂由试用者按需归档，服务保留已有文件。初始化过程中断可用 `Start-PlantHub.bat -Initialize` 续办。遇到已有运行数据缺失或损坏时先检查设置页诊断和原始文件。另开试用可用 `-DataDirectory` 指定独立目录。
+- 端口占用时可用 `Start-PlantHub.bat -Port 8081`，停止时传入相同的 `-Port`。重复启动会提示已有实例。构建产物与启动日志位于 `.pio/build/simulator/`。
+
+以下命令可单独编译主机目标。
+
+```powershell
+cmake -S simulator -B .pio/build/simulator -G 'MinGW Makefiles' -DCMAKE_BUILD_TYPE=Release
+cmake --build .pio/build/simulator --parallel 4
+```
+
 ## Git 与版本
 
 `main` 为长期主分支，按阶段开设短期英文分支。M2-A、M2-B 和 M2-C 共用 `feat/m2-device-platform`。阶段验收后，经项目负责人授权合并及清理分支。提交说明使用简体中文，阶段进度记入 [ROADMAP.md](ROADMAP.md)，版本变更记入 [CHANGELOG.md](../CHANGELOG.md)。硬件与软件各自管理版本，正式软件 Tag 使用语义化版本。普通阶段提交无需 Tag。禁止擅自改写历史、删除正式发布记录或清理用户未提交工作。
