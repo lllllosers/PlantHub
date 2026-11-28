@@ -15,7 +15,7 @@
 
 ## 板级配置
 
-[BoardProfile](../../src/platform/esp32/board/BoardProfile.h) 是代码中物理 GPIO、I2C 参数及 ADC 通道的唯一配置来源。ADS1115 的 ADDR 接地，探头 1、2 依次使用 `soilAdcChannels` 中的通道。`pumpGpios` 依次对应蠕动泵和隔膜泵。其余泵、ADC、缺水、漏水及 RTC 接口由 `reserved` 常量记录。SHT31 地址以实物扫描为准。MOS 有效电平待实测，M0-B 固件不配置水泵 GPIO。
+[BoardProfile](../../src/platform/esp32/board/BoardProfile.h) 是代码中物理 GPIO、I2C 参数及 ADC 通道的唯一配置来源。ADS1115 的 ADDR 接地，探头 1、2 依次使用 `soilAdcChannels` 中的通道。`pumpGpios` 依次对应蠕动泵和隔膜泵。其余泵、ADC、缺水、漏水及 RTC 接口由 `reserved` 常量记录。SHT31 地址以实物扫描为准。MOS 有效电平待实测，当前完整固件禁用两路水泵 GPIO 输出。
 
 [PlatformIO 配置](../../platformio.ini) 复用 pioarduino 的 `esp32-s3-devkitc1-n16r8`。构建候选为 16 MiB Quad Flash 和独立的 8 MiB Octal PSRAM，使用 QIO Flash 与 `qio_opi` Arduino 内存组合。实际模组丝印、Flash 和 PSRAM 容量及类型、USB 接口与烧录设置须在实物验收时核对。
 

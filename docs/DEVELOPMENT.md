@@ -32,11 +32,15 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 & $plantHubPio test -e native
 ```
 
-- `planthub_rev_b` 编译 `src/` 中的固件源码，包括 ESP32 专用的 NVS、FreeRTOS 和 LittleFS 适配。当前 `main.cpp` 只完成 Arduino 入口及空闲等待，链接器可移除未被引用的 Core、Application 和 Platform 实现。Flash 和 RAM 数据用于最小入口的构建基线，实际设备装配后的占用由后续阶段测定。嵌入式测试随实物验证需求添加。
+- `planthub_rev_b` 链接完整设备入口及 Core、Application、传感器、FreeRTOS 泵控、NVS、LittleFS、时钟与 Wi-Fi。构建工具提供完整入口的 Flash 和静态 RAM 数据，动态内存、栈余量和 PSRAM 使用以实物测量为准。原最小入口数据仅为历史基线。
 - `native` 编译正式 `src/core/`、`src/application/`、可移植存储和网络时钟逻辑，运行 `test/native/` 下的 Unity 测试。`test_application/` 以模拟时钟、设备和存储验证两盆植物闭环及安全门控。`test_storage/` 注入持久化各阶段的结果，验证正式恢复决策。`test_network/` 验证连接退避、UTC 信任、历史确认和离线灌溉门控。真实 Wi-Fi、SNTP、NVS、LittleFS 和 FreeRTOS 的运行行为仍需上板验证。
 - 两个环境都通过编译期断言核验 C++17。固件使用 `-std=gnu++17`，以支持 ESP-IDF 头文件的 `typeof` 和 FreeRTOS 的可变参数宏扩展。Native 使用 `-std=c++17` 验证可移植源码。固件构建须检查 APP 限额、Flash/RAM 和警告，使用框架分区工具核对 [分区文件](../partitions.csv) 及生成的表。主机测试须检查编译器、测试计数及实际编译的源码。
 - 工具链迁移验收先执行 `& $plantHubPio run -e planthub_rev_b -e native -t clean` 清理两项构建产物，再运行上面的构建和测试，核对实际编译命令。保留 `.pio/libdeps/` 中的项目库缓存。
 - 硬件候选配置及实物验收范围见 [Rev B 硬件基线](../hardware/rev-b/README.md)。烧录和实物试验按其中的授权约束执行。
+
+## 首次存储初始化
+
+默认固件不自动授权空白 NVS。项目负责人确认设备从未使用、泵动力电源已断开且批准本次调试后，方可用附加编译宏 `PLANTHUB_COMMISSION_STORAGE` 的专用构建。启动后从本地串口在 30 秒内以 115200 波特提交一行 `PROVISION NEW STORAGE`。固件须先确认泵控输出已禁用，再由存储层判定是否允许记录授权。完成后使用正常构建，原有授权种子支持断电续办。清空 NVS 不构成新设备的证据。
 
 ## Git 与版本
 
