@@ -40,17 +40,18 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 ## 首次存储初始化与 H1 诊断
 
-在 H1 的独立 checkout 中操作，保持控制板仅 USB 供电，断开泵动力和外接负载。Arduino UART0 和 ESP32-S3 原生 USB Serial/JTAG 均以 115200 输出一次启动摘要。日常构建只输出摘要，`planthub_rev_b_commission` 才接受本地串口指令。
+从长期工作区 E:\gitProject\PlantHub 操作，保持控制板仅 USB 供电，断开泵动力和外接负载。以下构建和上传使用 `--disable-auto-clean` 保留共享构建目录中的现有模拟器产物。Arduino UART0 和 ESP32-S3 原生 USB Serial/JTAG 均以 115200 输出一次启动摘要。日常构建只输出摘要，`planthub_rev_b_commission` 才接受本地串口指令。
 
 ```powershell
+Set-Location 'E:\gitProject\PlantHub'
 git status -sb
 git rev-parse HEAD
 $env:PLATFORMIO_CORE_DIR = 'D:\DevTools\PlatformIO'
 $pio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 & $pio --version
-& $pio run -e planthub_rev_b_commission
+& $pio run --disable-auto-clean -e planthub_rev_b_commission
 if ($LASTEXITCODE -ne 0) { throw 'H1 build failed' }
-& $pio run -e planthub_rev_b_commission -t upload --upload-port COM6
+& $pio run --disable-auto-clean -e planthub_rev_b_commission -t upload --upload-port COM6
 if ($LASTEXITCODE -ne 0) { throw 'H1 upload failed' }
 & $pio device monitor --port COM6 --baud 115200 --eol LF
 ```
@@ -71,9 +72,9 @@ LittleFS 首次操作必须逐段确认历史分区完全为擦除态，再把 `
 USB 供电可完成上面的状态、PSRAM、存储、空总线和临时 AP 检查。实际传感器及泵控步骤见[Rev B 实物核验](../hardware/rev-b/README.md#h1-实物核验)。完成后退出串口监视器，恢复正常固件并保留初始化数据。
 
 ```powershell
-& $pio run -e planthub_rev_b
+& $pio run --disable-auto-clean -e planthub_rev_b
 if ($LASTEXITCODE -ne 0) { throw 'Normal build failed' }
-& $pio run -e planthub_rev_b -t upload --upload-port COM6
+& $pio run --disable-auto-clean -e planthub_rev_b -t upload --upload-port COM6
 if ($LASTEXITCODE -ne 0) { throw 'Normal upload failed' }
 & $pio device monitor --port COM6 --baud 115200 --eol LF
 ```
