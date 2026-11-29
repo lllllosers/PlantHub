@@ -38,9 +38,47 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 - 工具链迁移验收先执行 `& $plantHubPio run -e planthub_rev_b -e native -t clean` 清理两项构建产物，再运行上面的构建和测试，核对实际编译命令。保留 `.pio/libdeps/` 中的项目库缓存。
 - 硬件候选配置及实物验收范围见 [Rev B 硬件基线](../hardware/rev-b/README.md)。烧录和实物试验按其中的授权约束执行。
 
-## 首次存储初始化
+## 首次存储初始化与 H1 诊断
 
-默认固件不自动授权空白 NVS。项目负责人确认设备从未使用、泵动力电源已断开且批准本次调试后，方可用附加编译宏 `PLANTHUB_COMMISSION_STORAGE` 的专用构建。启动后从本地串口在 30 秒内以 115200 波特提交一行 `PROVISION NEW STORAGE`。固件须先确认泵控输出已禁用，再由存储层判定是否允许记录授权。完成后使用正常构建，原有授权种子支持断电续办。清空 NVS 不构成新设备的证据。
+在 H1 的独立 checkout 中操作，保持控制板仅 USB 供电，断开泵动力和外接负载。Arduino UART0 和 ESP32-S3 原生 USB Serial/JTAG 均以 115200 输出一次启动摘要。日常构建只输出摘要，`planthub_rev_b_commission` 才接受本地串口指令。
+
+```powershell
+git status -sb
+git rev-parse HEAD
+$env:PLATFORMIO_CORE_DIR = 'D:\DevTools\PlatformIO'
+$pio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
+& $pio --version
+& $pio run -e planthub_rev_b_commission
+if ($LASTEXITCODE -ne 0) { throw 'H1 build failed' }
+& $pio run -e planthub_rev_b_commission -t upload --upload-port COM6
+if ($LASTEXITCODE -ne 0) { throw 'H1 upload failed' }
+& $pio device monitor --port COM6 --baud 115200 --eol LF
+```
+
+连接监视器后发送 `STATUS`，按需发送下列指令。每条指令单独按回车，不启用本地回显。通过 Ctrl+] 退出监视器。
+
+| 指令 | 预期与条件 |
+| --- | --- |
+| `STATUS` | 检查 Flash 物理容量、PSRAM 容量和初始化、配置与账本状态、NVS 授权、LittleFS 状态与可用字节、STA/AP、UTC 信任、I²C 和泵禁用。N16R8 板型预期 Flash 16777216 B、PSRAM 8388608 B。无已保存网络时 STA 未配置且 UTC 未同步。 |
+| `PSRAM TEST` | `OK PSRAM TEST bytes=65536 patterns=2`。专用堆分配失败或校验不一致时保留输出。 |
+| `I2C SCAN`、`SENSORS READ` | 空板预期无设备应答，采集报告缺失或通信异常。接线后检查 ADS1115 0x48、两路原始码与 ±4.096 V 档的估算电压，以及 SHT31 候选 0x44、温湿度和两个 CRC。 |
+| `AP START <password>`、`AP STOP` | 在受控环境输入自行设置的 8～63 个可打印 ASCII 字符组成的 WPA2 密码。固件不回显密码，不保存 STA 凭据。输出 `OK AP STARTED ssid=PlantHub-H1-…` 后用本地客户端加入，发送 `STATUS` 查看 AP IPv4，按需从客户端 ping 该地址。用 `AP STOP` 提前结束，授权窗口上限十分钟。 |
+| `PROVISION NEW STORAGE` | 负责人独立确认设备从未投入使用，泵动力已断开，且状态显示泵输出停用、NVS 未授权。预期 `OK NVS AUTHORIZED; REBOOT TO INITIALIZE`。按 EN 后重新查询，账本授权应从 `initializing` 变为 `initialized`，应用进入 `ready`。拒绝时先查 `STATUS`。已授权时重启续办，已有或异常数据保留。 |
+| `FORMAT NEW LITTLEFS` | 仅在负责人独立确认历史分区从未使用或正在接续本次首次格式化时输入。预期 `OK LITTLEFS READY`，随后 `STATUS` 显示 `fs_auth=complete`、挂载 `ESP_OK` 与可用字节。命令独立于 NVS 首次授权，只处理正式 `spiffs` 历史分区。 |
+
+LittleFS 首次操作必须逐段确认历史分区完全为擦除态，再把 `pending` 授权可靠写入 NVS。挂载失败本身不构成格式化依据。非空但未挂载、授权记录不可读、已有可挂载数据或已完成的分区均受保护。遇到 `fs_auth=pending` 时保留电源和输出记录，确认是同一次授权操作后，可在专用固件重新输入格式化命令。已可挂载时只补记完成，原进程若报告授权读写失败则先按 EN 重启复查。正常固件对待接续或不可确认授权的历史分区保持禁写。完成前使用本版本的专用固件，避免旧版本绕开授权日志。
+
+USB 供电可完成上面的状态、PSRAM、存储、空总线和临时 AP 检查。实际传感器及泵控步骤见[Rev B 实物核验](../hardware/rev-b/README.md#h1-实物核验)。完成后退出串口监视器，恢复正常固件并保留初始化数据。
+
+```powershell
+& $pio run -e planthub_rev_b
+if ($LASTEXITCODE -ne 0) { throw 'Normal build failed' }
+& $pio run -e planthub_rev_b -t upload --upload-port COM6
+if ($LASTEXITCODE -ne 0) { throw 'Normal upload failed' }
+& $pio device monitor --port COM6 --baud 115200 --eol LF
+```
+
+上述上传使用原分区表及应用镜像，NVS 和 LittleFS 数据分区保留。初始化与恢复过程禁止使用 `erase` 或 `uploadfs`。
 
 ## Windows 模拟器
 

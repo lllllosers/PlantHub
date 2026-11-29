@@ -19,6 +19,7 @@ public:
     Esp32PumpController& operator=(const Esp32PumpController&) = delete;
 
     bool begin();
+    bool outputsDisabled() const { return polarity_ == PumpPolarity::Unconfirmed; }
     void start(const core::StartPermit& permit) override;
     void priorityStop(core::StopRequest request) override;
     bool allPumpsVerifiedOff() const override;

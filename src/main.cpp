@@ -3,6 +3,7 @@
 
 #include "application/services/IrrigationScheduler.h"
 #include "platform/devices/RevBSensors.h"
+#include "platform/esp32/commission/DeviceConsole.h"
 #include "platform/esp32/devices/Esp32PumpController.h"
 #include "platform/esp32/devices/WireSensorBus.h"
 #include "platform/esp32/network/Esp32Clock.h"
@@ -44,6 +45,7 @@ struct Services {
     platform::Esp32Network network;
     application::IrrigationScheduler scheduler{capabilities(), deviceClock, sensors, pumpController(),
                                                config, runtime, history};
+    platform::DeviceConsole console{scheduler, bus, sensors, pumpController(), network, deviceClock, history};
     std::optional<core::MonotonicMs> lastTick;
 };
 
@@ -52,45 +54,13 @@ Services& services() {
     return instance;
 }
 
-#ifdef PLANTHUB_COMMISSION_STORAGE
-constexpr bool storageCommissioningBuild = true;
-#else
-constexpr bool storageCommissioningBuild = false;
-#endif
-
-void requestNewStorage(platform::Esp32PumpController& pump) {
-    // 仅授权调试构建可用。操作者须独立确认设备从未投入使用，且断开泵动力电源。
-    constexpr char confirmation[] = "PROVISION NEW STORAGE";
-    Serial.begin(115200);
-    Serial.println("Authorized commissioning only. Pumps must be disconnected. Enter PROVISION NEW STORAGE.");
-    std::size_t matched = 0;
-    const auto opened = platform::Esp32Clock::monotonicMs();
-    while (platform::Esp32Clock::monotonicMs() - opened < 30'000) {
-        const int byte = Serial.read();
-        if (byte == '\n' || byte == '\r') {
-            if (matched == sizeof(confirmation) - 1) {
-                const bool authorized = pump.allPumpsVerifiedOff() && platform::provisionNewStorage();
-                Serial.println(authorized ? "Storage authorization recorded." : "Storage authorization rejected.");
-                return;
-            }
-            matched = 0;
-        } else if (byte >= 0) {
-            matched = matched < sizeof(confirmation) - 1 && byte == confirmation[matched]
-                ? matched + 1 : sizeof(confirmation);
-        }
-        delay(1);
-    }
-}
-
 }  // namespace
 
 void setup() {
     auto& pump = pumpController();
     pump.begin();
-    if constexpr (storageCommissioningBuild) {
-        requestNewStorage(pump);
-    }
     auto& device = services();
+    device.console.begin();
     device.bus.begin();
     device.history.mount();
     device.network.begin(platform::Esp32Clock::monotonicMs());
@@ -112,5 +82,6 @@ void loop() {
             device.history.maintain(loaded->config, deviceClock.now());
         }
     }
+    device.console.service();
     delay(20);
 }

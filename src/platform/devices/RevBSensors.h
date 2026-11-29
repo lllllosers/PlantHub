@@ -5,6 +5,8 @@
 
 namespace planthub::platform {
 
+inline constexpr float ads1115VoltsPerCount = 4.096f / 32768.0f;
+
 // 与实际 Wire 适配共用命令、校验和采样时刻。仅由普通服务调用。
 template <typename Bus>
 class RevBSensors final : public application::SensorSource {

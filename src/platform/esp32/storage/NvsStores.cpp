@@ -33,6 +33,8 @@ constexpr Slot configSlot{"config_busy", "config", "config_next", maxConfigBytes
 constexpr Slot runtimeSlot{"runtime_busy", "runtime", "runtime_next", maxRuntimeBytes};
 std::mutex transactions;
 SnapshotTransaction snapshots;
+constexpr char historyKey[] = "history_init";
+bool historyCommitUncertain = false;
 
 const Slot& slotFor(Kind kind) { return kind == Kind::Config ? configSlot : runtimeSlot; }
 
@@ -137,6 +139,85 @@ bool provisionNewStorage() {
     std::lock_guard<std::mutex> lock(transactions);
     NvsStorage storage(NVS_READWRITE);
     return snapshots.provision(storage);
+}
+
+StorageAuthorization storageAuthorization() {
+    std::lock_guard<std::mutex> lock(transactions);
+    NvsStorage storage(NVS_READONLY);
+    const auto runtime = snapshots.loadRuntime(storage);
+    const auto config = snapshots.loadConfig(storage);
+    if (runtime.snapshot) {
+        if (runtime.snapshot->initializing &&
+            (config.status == LoadStatus::FirstUse || config.status == LoadStatus::Loaded)) {
+            return StorageAuthorization::Initializing;
+        }
+        if (!runtime.snapshot->initializing && config.status == LoadStatus::Loaded) {
+            return StorageAuthorization::Initialized;
+        }
+    }
+    if (runtime.status == LoadStatus::Missing && config.status == LoadStatus::Missing) {
+        // 两个选择值缺失时仍由 provision() 验证全部历史候选是否缺失。
+        for (const auto kind : {Kind::Config, Kind::Runtime}) {
+            for (const auto bank : {Bank::A, Bank::B}) {
+                if (storage.read(kind, bank).status != LoadStatus::Missing) {
+                    return StorageAuthorization::Unavailable;
+                }
+            }
+        }
+        return StorageAuthorization::None;
+    }
+    return StorageAuthorization::Unavailable;
+}
+
+HistoryAuthorization historyAuthorization() {
+    std::lock_guard<std::mutex> lock(transactions);
+    if (nvsInitResult != ESP_OK || historyCommitUncertain) {
+        return HistoryAuthorization::Unavailable;
+    }
+    nvs_handle_t handle;
+    auto status = nvs_open_from_partition("nvs", nameSpace, NVS_READONLY, &handle);
+    std::uint8_t value = 0;
+    if (status == ESP_OK) {
+        status = nvs_get_u8(handle, historyKey, &value);
+        nvs_close(handle);
+    }
+    if (status == ESP_ERR_NVS_NOT_FOUND) {
+        return HistoryAuthorization::None;
+    }
+    if (status == ESP_OK && value == 1) {
+        return HistoryAuthorization::Pending;
+    }
+    if (status == ESP_OK && value == 2) {
+        return HistoryAuthorization::Complete;
+    }
+    return HistoryAuthorization::Unavailable;
+}
+
+bool saveHistoryAuthorization(HistoryAuthorization state) {
+    std::lock_guard<std::mutex> lock(transactions);
+    if (nvsInitResult != ESP_OK || historyCommitUncertain ||
+        (state != HistoryAuthorization::Pending && state != HistoryAuthorization::Complete)) {
+        return false;
+    }
+    nvs_handle_t handle;
+    const auto status = nvs_open_from_partition("nvs", nameSpace, NVS_READWRITE, &handle);
+    if (!report(status, "open history authorization")) {
+        return false;
+    }
+    std::uint8_t previous = 0;
+    const auto stored = nvs_get_u8(handle, historyKey, &previous);
+    const bool expected = state == HistoryAuthorization::Pending ? stored == ESP_ERR_NVS_NOT_FOUND
+                                                                   : stored == ESP_OK && previous == 1;
+    if (!expected) {
+        nvs_close(handle);
+        return false;
+    }
+    const std::uint8_t value = state == HistoryAuthorization::Pending ? 1 : 2;
+    const bool committed = report(nvs_set_u8(handle, historyKey, value), "set history authorization") &&
+                           report(nvs_commit(handle), "commit history authorization");
+    nvs_close(handle);
+    historyCommitUncertain = !committed;
+    return committed;
 }
 
 LoadResult<ConfigSnapshot> NvsConfigStore::load() {

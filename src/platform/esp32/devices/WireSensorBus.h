@@ -15,6 +15,13 @@ public:
         return ready_;
     }
     bool ready() const { return ready_; }
+    std::uint8_t probe(std::uint8_t address) {
+        if (!ready_) {
+            return 4;
+        }
+        Wire.beginTransmission(address);
+        return Wire.endTransmission();
+    }
     void waitMs(std::uint32_t ms) { delay(ms); }
 
     template <std::size_t N>

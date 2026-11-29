@@ -32,6 +32,7 @@ public:
     bool begin(core::MonotonicMs now);
     void service(core::MonotonicMs now);
     NetworkStatus status() const;
+    bool stationConfigured() const { return configured_; }
 
     // 可信调用方先认证提交及来源，再从服务端授权上下文取编号。客户端输入本身不能授权。
     StationConfigResult configureStationFromProvisioning(std::uint64_t authorization, std::string_view ssid,

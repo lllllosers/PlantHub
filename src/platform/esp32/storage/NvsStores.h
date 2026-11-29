@@ -1,6 +1,7 @@
 #pragma once
 
 #include "platform/storage/RuntimeSave.h"
+#include "platform/storage/HistoryCommissioning.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -8,8 +9,12 @@
 
 namespace planthub::platform {
 
-// 仅供已获授权的新设备初始化调用。调用方须先确认泵已关闭且服务未启动。
+// 首次授权只在配置和账本尚未启用、且确认泵输出关闭时调用。授权后重启恢复。
 bool provisionNewStorage();
+enum class StorageAuthorization { None, Initializing, Initialized, Unavailable };
+StorageAuthorization storageAuthorization();
+HistoryAuthorization historyAuthorization();
+bool saveHistoryAuthorization(HistoryAuthorization state);
 
 class NvsConfigStore final : public application::ConfigStore {
 public:

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "platform/storage/HistoryFormat.h"
+#include "platform/storage/HistoryCommissioning.h"
+
+#include <esp_err.h>
 
 #include <functional>
 
@@ -15,6 +18,10 @@ public:
     using ChunkVisitor = std::function<bool(std::string_view data)>;
 
     bool mount();
+    esp_err_t mountError() const { return mountError_; }
+    std::optional<std::size_t> availableBytes() const;
+    // 专用串口调用方负责确认设备及电气条件。常规挂载永不格式化。
+    HistoryCommissionResult initializeNewFileSystem();
     bool writeMonitoring(const application::MonitoringSnapshot& snapshot) override;
     bool writeIrrigation(const core::IrrigationRecord& record) override;
     HistoryStatus lastWriteStatus() const { return lastWriteStatus_; }
@@ -35,6 +42,7 @@ private:
     };
 
     bool mounted_ = false;
+    esp_err_t mountError_ = ESP_ERR_INVALID_STATE;
     HistoryStatus lastWriteStatus_ = HistoryStatus::Ok;
     HistoryClock clock_;
     std::optional<RetentionRun> lastCleanup_;

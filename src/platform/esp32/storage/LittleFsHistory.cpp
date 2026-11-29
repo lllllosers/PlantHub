@@ -1,8 +1,14 @@
 #include "platform/esp32/storage/LittleFsHistory.h"
 
+#include "platform/esp32/storage/NvsStores.h"
+
 #include <esp_littlefs.h>
+#include <esp_partition.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <esp_log.h>
 
+#include <array>
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
@@ -20,6 +26,48 @@ constexpr char monitoringDirectory[] = "/littlefs/history/monitoring";
 constexpr char irrigationDirectory[] = "/littlefs/history/irrigation";
 constexpr std::size_t monitoringUntimedLimit = 256 * 1024;
 constexpr std::size_t irrigationUntimedLimit = 128 * 1024;
+
+esp_vfs_littlefs_conf_t mountOptions() {
+    esp_vfs_littlefs_conf_t options{};
+    options.base_path = mountPath;
+    options.partition_label = partition;
+    return options;
+}
+
+const esp_partition_t* historyPartition() {
+    return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, partition);
+}
+
+HistoryProbe probeFileSystem() {
+    auto options = mountOptions();
+    options.read_only = true;
+    const auto status = esp_vfs_littlefs_register(&options);
+    if (status == ESP_OK) {
+        return esp_vfs_littlefs_unregister(partition) == ESP_OK ? HistoryProbe::Usable : HistoryProbe::Error;
+    }
+    return status == ESP_FAIL ? HistoryProbe::Unmountable : HistoryProbe::Error;
+}
+
+BlankPartition checkBlankPartition() {
+    const auto* target = historyPartition();
+    if (!target || target->encrypted) {
+        return BlankPartition::ReadError;
+    }
+    std::array<std::uint8_t, 512> bytes{};
+    for (std::size_t offset = 0; offset < target->size; offset += bytes.size()) {
+        const auto count = std::min<std::size_t>(bytes.size(), target->size - offset);
+        if (esp_partition_read(target, offset, bytes.data(), count) != ESP_OK) {
+            return BlankPartition::ReadError;
+        }
+        if (std::any_of(bytes.begin(), bytes.begin() + count, [](std::uint8_t b) { return b != 0xff; })) {
+            return BlankPartition::NonBlank;
+        }
+        if (offset % (64 * 1024) == 0) {
+            vTaskDelay(1);
+        }
+    }
+    return BlankPartition::Blank;
+}
 
 const char* directory(HistoryKind kind) {
     return kind == HistoryKind::Monitoring ? monitoringDirectory : irrigationDirectory;
@@ -74,21 +122,46 @@ bool appendFile(int fd, off_t previousSize, std::string_view payload) {
 
 bool LittleFsHistory::mount() {
     if (!mounted_) {
-        esp_vfs_littlefs_conf_t options{};
-        options.base_path = mountPath;
-        options.partition_label = partition;
-        options.format_if_mount_failed = false;
-        const auto status = esp_vfs_littlefs_register(&options);
-        if (status != ESP_OK) {
-            ESP_LOGE(tag, "mount: %s", esp_err_to_name(status));
+        if (!historyMountAllowed(historyAuthorization())) {
+            mountError_ = ESP_ERR_INVALID_STATE;
+            return false;
+        }
+        const auto options = mountOptions();
+        mountError_ = esp_vfs_littlefs_register(&options);
+        if (mountError_ != ESP_OK) {
+            ESP_LOGE(tag, "mount: %s", esp_err_to_name(mountError_));
             return false;
         }
         mounted_ = makeDirectory(historyRoot) && makeDirectory(monitoringDirectory) && makeDirectory(irrigationDirectory);
         if (!mounted_) {
+            mountError_ = ESP_FAIL;
             esp_vfs_littlefs_unregister(partition);
         }
     }
     return mounted_;
+}
+
+std::optional<std::size_t> LittleFsHistory::availableBytes() const {
+    std::size_t total = 0, used = 0;
+    if (!mounted_ || esp_littlefs_info(partition, &total, &used) != ESP_OK || used > total) {
+        return {};
+    }
+    return total - used;
+}
+
+HistoryCommissionResult LittleFsHistory::initializeNewFileSystem() {
+    if (mounted_) {
+        return HistoryCommissionResult::Protected;
+    }
+    const auto result = commissionHistory(historyAuthorization(), probeFileSystem, checkBlankPartition,
+        saveHistoryAuthorization, [] {
+            const auto* target = historyPartition();
+            return target && !target->encrypted && esp_littlefs_format_partition(target) == ESP_OK;
+        });
+    if (result == HistoryCommissionResult::Ready && !mount()) {
+        return HistoryCommissionResult::MountError;
+    }
+    return result;
 }
 
 HistoryStatus LittleFsHistory::append(HistoryKind kind, std::optional<core::UtcSeconds> utc,
