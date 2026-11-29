@@ -20,7 +20,7 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 & $plantHubPio test -e native
 ```
 
-硬件版本为 V0.1 Rev B，ERC、泵控制安全和实物通电验收待完成。M1 验收覆盖软件构建及主机测试。烧录和实物测试需项目负责人授权。见 [Rev B 硬件基线](hardware/rev-b/README.md)。
+硬件版本为 V0.1 Rev B。H0 主控基础验收及 H1 本轮首次启用实物验收已通过，ADS1115 的 A0、A1 基础采集和通道独立性已完成 H2 部分验证。正式 ERC、其余传感器及标定、实际泵控安全和整机联调待验，两路水泵输出继续禁用。烧录和后续实物测试需项目负责人授权。见 [Rev B 实测结果](hardware/rev-b/README.md#h1-实物核验)。
 
 ## 项目文档
 
