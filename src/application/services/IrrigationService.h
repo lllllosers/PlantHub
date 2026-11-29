@@ -21,6 +21,10 @@ public:
     BootStatus bootStatus() const { return boot_; }
     LoadStatus runtimeLoadStatus() const { return runtimeStatus_; }
     const core::Irrigation* coreStatus() const { return engine_ ? &*engine_ : nullptr; }
+    const core::CriticalState* confirmedState() const {
+        return boot_ == BootStatus::Ready && confirmed_ ? &*confirmed_ : nullptr;
+    }
+    bool outputAvailable() const { return pump_.outputAvailable(); }
     bool automaticPaused() const;
     core::Fault fault() const;
     bool runtimeSaveFailed() const { return saveFailed_; }
@@ -66,6 +70,7 @@ private:
     RuntimeStateStore& store_;
     HistorySink& history_;
     std::optional<core::Irrigation> engine_;
+    std::optional<core::CriticalState> confirmed_;
     BootStatus boot_ = BootStatus::WaitingForPumps;
     LoadStatus runtimeStatus_ = LoadStatus::ReadFailed;
     bool startupStopSent_ = false;

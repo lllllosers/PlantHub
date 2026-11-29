@@ -9,7 +9,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace planthub::simulator {
+namespace planthub::web {
 
 struct Field {
     enum class Kind { Null, Boolean, Number, String, List, Object };
@@ -44,4 +44,4 @@ std::optional<T> integer(const Fields& fields, std::string_view key, bool quoted
     return parseNumber<T>(field->second.text);
 }
 
-}  // namespace planthub::simulator
+}  // namespace planthub::web

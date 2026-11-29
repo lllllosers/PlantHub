@@ -235,7 +235,7 @@ bool LittleFsHistory::writeIrrigation(const core::IrrigationRecord& record) {
     return lastWriteStatus_ == HistoryStatus::Ok;
 }
 
-bool LittleFsHistory::list(HistoryKind kind, const FileVisitor& visit) const {
+bool LittleFsHistory::list(HistoryKind kind, const FileVisitor& visit, std::optional<std::size_t> entryLimit) const {
     if (!mounted_ || !visit) {
         return false;
     }
@@ -245,12 +245,14 @@ bool LittleFsHistory::list(HistoryKind kind, const FileVisitor& visit) const {
     }
     bool ok = true;
     for (;;) {
+        if (entryLimit && *entryLimit == 0) break;
         errno = 0;
         const auto* item = ::readdir(dir);
         if (!item) {
             ok = errno == 0;
             break;
         }
+        if (entryLimit) --*entryLimit;
         if (!managed(item->d_name)) {
             continue;
         }
@@ -267,7 +269,8 @@ bool LittleFsHistory::list(HistoryKind kind, const FileVisitor& visit) const {
     return ::closedir(dir) == 0 && ok;
 }
 
-bool LittleFsHistory::stream(HistoryKind kind, std::string_view filename, const ChunkVisitor& visit) const {
+bool LittleFsHistory::stream(HistoryKind kind, std::string_view filename, const ChunkVisitor& visit,
+                             std::optional<std::size_t> tailBytes) const {
     if (!mounted_ || !visit || !managed(filename)) {
         return false;
     }
@@ -277,6 +280,9 @@ bool LittleFsHistory::stream(HistoryKind kind, std::string_view filename, const 
     }
     struct stat entry{};
     bool ok = ::fstat(fd, &entry) == 0 && S_ISREG(entry.st_mode);
+    if (ok && tailBytes && static_cast<std::size_t>(entry.st_size) > *tailBytes) {
+        ok = ::lseek(fd, entry.st_size - static_cast<off_t>(*tailBytes), SEEK_SET) >= 0;
+    }
     char buffer[512];
     while (ok) {
         const auto size = ::read(fd, buffer, sizeof(buffer));

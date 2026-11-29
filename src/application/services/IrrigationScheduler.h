@@ -19,6 +19,7 @@ public:
 
     const ConfigurationService& configuration() const { return configuration_; }
     const MonitoringService& monitoring() const { return monitoring_; }
+    const core::ChannelCapabilities& capabilities() const { return channels_; }
     IrrigationService& irrigation() { return irrigation_; }
 
 private:

@@ -134,6 +134,9 @@ public:
     void closed();
     bool active() const { return active_; }
     bool usable(core::MonotonicMs now) const;
+    std::optional<std::uint64_t> currentAuthorization(core::MonotonicMs now) const {
+        return usable(now) ? std::optional{authorization_} : std::nullopt;
+    }
     bool accepts(std::optional<std::uint64_t> authorization, core::MonotonicMs now) const {
         return !authorization || (sameAuthorization(*authorization) && usable(now));
     }

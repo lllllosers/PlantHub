@@ -93,17 +93,11 @@ public:
         app::LoadResult<app::RuntimeSnapshot> load() override;
         void startSave(core::SaveId id, const app::RuntimeSnapshot& snapshot) override;
         std::optional<app::SaveCompletion> pollSave() override;
-        const core::CriticalState* persisted() const { return confirmed_ ? &*confirmed_ : nullptr; }
         void join();
         const fs::path path;
 
     private:
-        struct WriteResult {
-            app::SaveCompletion completion;
-            core::CriticalState state;
-        };
-        std::future<WriteResult> saving_;
-        std::optional<core::CriticalState> confirmed_;
+        std::future<app::SaveCompletion> saving_;
     } runtime;
 
     struct History final : app::HistorySink {

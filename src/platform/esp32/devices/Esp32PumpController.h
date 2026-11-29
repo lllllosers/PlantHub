@@ -20,6 +20,7 @@ public:
 
     bool begin();
     bool outputsDisabled() const { return polarity_ == PumpPolarity::Unconfirmed; }
+    bool outputAvailable() const override { return !outputsDisabled(); }
     void start(const core::StartPermit& permit) override;
     void priorityStop(core::StopRequest request) override;
     bool allPumpsVerifiedOff() const override;

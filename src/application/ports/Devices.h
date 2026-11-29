@@ -47,6 +47,7 @@ using PumpEvent = std::variant<PumpStarted, PumpFault, core::PumpStopped>;
 class PumpController {
 public:
     virtual ~PumpController() = default;
+    virtual bool outputAvailable() const { return true; }
     // 命令与事件查询均须立即返回，实际动作由设备侧执行。
     // 许可只能消费一次。启动未发生时也须提供可靠的关泵证据。
     virtual void start(const core::StartPermit& permit) = 0;

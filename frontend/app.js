@@ -52,6 +52,9 @@ const errors = {
   too_short: '目标水量对应的时长短于水泵的最短有效时长', too_long: '目标水量对应的时长超过允许上限',
   invalid_moisture_threshold: '低湿度阈值须在 0 到 100% 之间', invalid_consecutive_count: '连续采样次数须为正整数',
   invalid_cooldown: '冷却时间须为正数', not_found: '该项目已被删除或当前不可用',
+  output_disabled: '真实泵输出尚未启用，当前不能执行灌溉',
+  invalid_credentials: '请检查 Wi-Fi 名称及密码',
+  authentication_required: '请重新打开设备地址，使用管理员密码登录',
 };
 const sources = { manual: '手动', scheduled: '定时', smart: '智能' };
 const stopReasons = { planned: '计划结束', manual: '人工停止', maximum_duration: '达到最长时限',
@@ -138,10 +141,11 @@ function autoText() {
 
 function updateStatusViews() {
   const connection = $('#connection');
-  connection.textContent = '本机在线';
+  connection.textContent = status.mode === 'device' ? '局域网在线' : '本机在线';
   connection.dataset.tone = 'ok';
   $('#simulation-mark').hidden = status.mode !== 'simulation';
-  $('#footer-mode').textContent = status.mode === 'simulation' ? 'Windows 模拟设备 · 无物理输出' : '';
+  $('#footer-mode').textContent = status.mode === 'simulation' ? 'Windows 模拟设备 · 无物理输出' :
+    (status.stationIp ?? '设备地址不可用');
   $('#stop-all').disabled = stopPending || stopSubmitting;
   $('.modal-stop').disabled = stopPending || stopSubmitting;
   if ($('#summary')) {
@@ -149,7 +153,8 @@ function updateStatusViews() {
       ? enumText(phaseNames, irrigation.phase) : enumText(bootNames, status.bootStatus);
     const locked = irrigation.fault !== 'none' ? ' · 故障锁定' : '';
     $('#summary').innerHTML = `
-      <div class="summary-group"><span class="muted">设备状态</span><strong>${device}${locked}</strong></div>
+      <div class="summary-group"><span class="muted">设备状态</span><strong>${device}${locked}</strong>
+      ${irrigation.outputAvailable === false ? '<p class="description">泵输出禁用</p>' : ''}</div>
       <div class="summary-group"><span class="muted">自动灌溉</span><strong>${autoText()}</strong></div>
       <div class="summary-group"><span class="muted">今日已用额度</span><strong>${display(status.todayUsedMl, ' mL')}</strong></div>
       ${irrigation.automaticPaused ? '<a class="button secondary" href="#irrigation">查看与恢复自动灌溉</a>' : ''}
@@ -309,7 +314,8 @@ function irrigationPage(selected, data) {
     `<section id="execution" class="card" aria-label="执行状态"><div class="summary" id="execution-state" aria-live="polite"></div>
     <div class="actions"><button class="secondary" id="resume" hidden>恢复自动灌溉</button>
     <button class="secondary" id="unlock" hidden>解除故障锁定</button></div>
-    <p class="feedback" id="execution-feedback" role="status" hidden></p></section>
+    <p class="feedback" id="execution-feedback" role="status" hidden></p>
+    <p class="description" id="outputs-disabled" hidden>当前设备的真实泵输出禁用。可以保存配置和标定参数。</p></section>
     <nav class="subnav" aria-label="灌溉功能">${links}</nav>
     <p id="operation-feedback" class="feedback page-notice" role="status" hidden></p>
     <section class="section" id="irrigation-tab"></section>`;
@@ -453,6 +459,7 @@ async function action(path, message) {
 function renderExecution() {
   const holder = $('#execution-state');
   if (!holder || !irrigation) return;
+  $('#outputs-disabled').hidden = irrigation.outputAvailable !== false;
   const { phase, active, fault, automaticPaused, pumpsVerifiedOff, stateReliable, runtimeSaveFailed, group } = irrigation;
   holder.innerHTML = `<div class="summary-group"><span class="muted">执行状态</span>
     <strong>${enumText(phaseNames, phase)}</strong>${active ? `<p class="description">${safe(zoneName(active.zoneId))}
@@ -557,6 +564,7 @@ async function historyPage(version, older = false) {
     <th>目标水量</th><th>结果与结束原因</th><th>确认运行时长</th><th>估算水量</th></tr></thead><tbody>${rows}</tbody></table>` :
     '<p class="muted">暂无灌溉记录。执行并结算一次灌溉后，记录会出现在这里。</p>'}</div>
     <div class="actions">${historyCursor ? '<button type="button" class="secondary" id="older-history">较早记录</button>' : ''}</div>
+    ${data.limited ? '<p class="description section">当前仅显示设备保留的近期查询范围。</p>' : ''}
     <p id="history-feedback" class="feedback" role="status" hidden></p><p class="description section">环境曲线和 CSV 导出将在后续阶段提供。</p>`;
   const load = older => historyPage(version, older).catch(error => feedback($('#history-feedback'), explain(error), 'error'));
   $('#latest-history').addEventListener('click', () => load(false));
@@ -571,7 +579,6 @@ async function settingsPage(version) {
   const [settings, diagnostics, device] = await Promise.all([
     api('/settings').catch(error => ({ error })), api('/diagnostics'), api('/status'),
   ]);
-  const inputs = device.mode === 'simulation' ? await api('/simulation/sensors') : null;
   if (version !== pageVersion) return;
   const monitored = settings.error ? `<p class="description">${safe(explain(settings.error))}</p>` :
     `<section class="card"><h2>监测设置</h2>
@@ -581,7 +588,8 @@ async function settingsPage(version) {
       <p class="description">采集控制测量频率，刷新控制页面读取频率，历史间隔控制定期留档。</p></section>
       <section class="card"><h2>时间设置</h2><dl>
         ${detail('当前固定时区', offsetText(settings.utcOffsetMinutes))}
-        ${detail('时间来源', device.timeSource === 'windows' ? 'Windows 本地时钟' : '未报告')}
+        ${detail('时间来源', device.timeSource === 'windows' ? 'Windows 本地时钟' :
+          device.timeSource === 'sntp' ? 'SNTP 校准时间' : '尚无可信时间')}
         ${detail('有效状态', device.utcSeconds == null ? '时间不可用' : '可读取时间')}
       </dl><label>固定时区偏移 (±HH:MM)
         <input name="offset" required placeholder="+08:00" value="${offsetText(settings.utcOffsetMinutes).slice(3).replace('−', '-')}"></label>
@@ -594,7 +602,8 @@ async function settingsPage(version) {
         </div><p class="description">时段影响定时及智能灌溉。手动灌溉和监测可全天使用。</p></section>
       <div class="actions"><button>保存系统设置</button></div><p class="feedback" role="status" hidden></p>`;
   const degraded = diagnostics.configurationStorage !== 'loaded' || diagnostics.runtimeStorage !== 'loaded' ||
-    diagnostics.runtimeSaveFailed || diagnostics.irrigationHistoryWriteFailed || diagnostics.monitoringHistoryWriteFailed;
+    diagnostics.runtimeSaveFailed || diagnostics.irrigationHistoryWriteFailed || diagnostics.monitoringHistoryWriteFailed ||
+    diagnostics.historyMounted === false;
   page.innerHTML = heading(titles.settings, '调整监测、时区和自动灌溉时段。') +
     `<form class="grid settings-grid" id="system-form">${monitored}</form>
       <details class="card section device-diagnostics"><summary>设备诊断 · ${degraded ? '有项目需要检查' : '状态正常'}</summary>
@@ -603,6 +612,7 @@ async function settingsPage(version) {
       ${detail('配置存储', diagnostics.configurationStorage === 'loaded' ? '已加载' : '不可用')}
       ${detail('灌溉账本', diagnostics.runtimeStorage === 'loaded' ? '已加载' : '不可用')}
       ${detail('账本保存', diagnostics.runtimeSaveFailed ? '出现错误' : '无错误')}
+      ${diagnostics.historyMounted == null ? '' : detail('历史存储', diagnostics.historyMounted ? '已挂载' : '不可用')}
       ${detail('灌溉历史写入', diagnostics.irrigationHistoryWriteFailed ? '出现错误' : '无错误')}
       ${detail('监测历史写入', diagnostics.monitoringHistoryWriteFailed ? '出现错误' : '无错误')}
       </dl></details>`;
@@ -625,47 +635,28 @@ async function settingsPage(version) {
       void pollStatus();
     });
   });
-  if (inputs) {
-    addSimulatorForm(inputs);
-    page.insertAdjacentHTML('beforeend', `<form class="card section" id="clock-form"><h2>模拟时间</h2>
-      <p class="description">调整本次运行速度。时间与采样会一起推进，灌溉、额度和时段保护继续生效。</p>
-      <label class="section">推进速度<select name="rate">${[1, 4, 10].map(rate =>
-        `<option value="${rate}"${device.clockRate === rate ? ' selected' : ''}>${rate} 倍</option>`).join('')}</select></label>
-      <div class="actions"><button>应用推进速度</button></div><p class="feedback" role="status" hidden></p></form>`);
-    const clock = $('#clock-form');
-    clock.addEventListener('submit', event => {
-      event.preventDefault();
-      saveForm(clock, '/simulation/clock', { rate: Number(clock.elements.rate.value) }, '推进速度已应用。');
-    });
+  if (device.mode === 'simulation') {
+    const { renderSimulation } = await import('./simulation.js');
+    await renderSimulation(page, device, saveForm, () => version === pageVersion);
+  } else {
+    renderDeviceNetwork(device);
   }
 }
 
-function addSimulatorForm(input) {
-  const statusMenu = (key, value) => `<select name="${key}">${Object.entries({
-    success: '正常', missing: '缺测', failed: '失败', invalid: '无效读数',
-  }).map(([id, label]) => `<option value="${id}"${value === id ? ' selected' : ''}>${label}</option>`).join('')}</select>`;
-  page.insertAdjacentHTML('beforeend', `<form class="card section" id="simulation-form"><h2>模拟传感器</h2>
-    <p class="description">输入会在下次采样时生效。重启后恢复示例输入。</p>
-    <div class="grid section">
-    <label>土壤通道 1 (%)
-      <input name="soil1Percent" type="number" min="0" max="100" required value="${input.soil1Percent}"></label>
-    <label>通道 1 采集状态${statusMenu('soil1Status', input.soil1Status)}</label>
-    <label>土壤通道 2 (%)
-      <input name="soil2Percent" type="number" min="0" max="100" required value="${input.soil2Percent}"></label>
-    <label>通道 2 采集状态${statusMenu('soil2Status', input.soil2Status)}</label>
-    <label>空气温度 (°C)<input name="temperature" type="number" min="-40" max="60" step=".1" required value="${input.temperatureTenths / 10}"></label>
-    <label>空气相对湿度 (%)<input name="humidity" type="number" min="0" max="100" step=".1" required value="${input.humidityTenths / 10}"></label>
-    <label>空气采集状态${statusMenu('airStatus', input.airStatus)}</label></div>
-    <div class="actions"><button>应用模拟输入</button></div><p class="feedback" role="status" hidden></p></form>`);
-  const form = $('#simulation-form');
+function renderDeviceNetwork(device) {
+  const states = { online: '已连接', connecting: '正在连接', waiting: '等待连接', setup_required: '待配网' };
+  page.insertAdjacentHTML('beforeend', `<form class="card section" id="station-form"><h2>家庭 Wi-Fi</h2>
+    <dl>${detail('连接状态', enumText(states, device.networkState))}
+    ${detail('设备地址', device.stationIp == null ? '未获址' : safe(device.stationIp))}</dl>
+    <p class="description">保存后设备会尝试切换网络。请从串口确认结果与新地址。</p>
+    <label class="section">Wi-Fi 名称<input name="ssid" required maxlength="32" autocomplete="off"></label>
+    <label class="section">Wi-Fi 密码<input name="password" type="password" maxlength="64" autocomplete="new-password"></label>
+    <div class="actions"><button>提交网络配置</button></div><p class="feedback" role="status" hidden></p></form>`);
+  const form = $('#station-form');
   form.addEventListener('submit', event => {
     event.preventDefault();
-    const data = Object.fromEntries(new FormData(form));
-    saveForm(form, '/simulation/sensors', {
-      soil1Percent: Number(data.soil1Percent), soil2Percent: Number(data.soil2Percent),
-      soil1Status: data.soil1Status, soil2Status: data.soil2Status, airStatus: data.airStatus,
-      temperatureTenths: Math.round(Number(data.temperature) * 10), humidityTenths: Math.round(Number(data.humidity) * 10),
-    }, '模拟输入已应用，等待下次采样。');
+    const values = Object.fromEntries(new FormData(form));
+    saveForm(form, '/network/station', values, '请求已受理。请从串口确认保存结果及设备地址。', () => form.reset());
   });
 }
 

@@ -79,7 +79,7 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 
 历史清理须先收到可信时间来源独立核实绝对 UTC 的事件。普通 `maintain()` 样本用于检查日期有效性、提供生效配置，并核对至少 60 秒的 UTC 与单调时间连续性。失去有效 UTC、单调回拨或发现 UTC 跳变会撤销删除资格。恢复需要新的可信确认和稳定观察，单靠跳变后的持续走时无法恢复。已有连续可信 UTC 水位继续限制回拨。若任一目录含晚于当前 UTC 日的文件，两类均暂停删除。只有超过保留期的完整日文件可删除，当天计入保留期。未定时和非法文件名不参与清理，空间不足只报告写入失败。
 
-后续构建阶段将 HTML、CSS、JS、图标和本地图表库打包、压缩并嵌入固件。网页与固件一起发布，历史数据保存在独立的文件系统分区。Flash 布局见 [Rev B 硬件基线](../hardware/rev-b/README.md#flash-布局)。
+构建从 `frontend/` 的共享页面和配网资源生成 gzip 数组并链接进应用镜像。模拟设置模块由 Windows 服务单独提供。历史继续保存在现有 LittleFS 分区。Flash 布局见 [Rev B 硬件基线](../hardware/rev-b/README.md#flash-布局)。
 
 ## 时钟与网络平台
 
@@ -88,12 +88,12 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 - SNTP 请求窗口从排入 DNS 工作开始，回复必须在实际发送时刻及之后、请求开始加 20 秒之前到达 lwIP 接收回调。截止时刻相等视为超时。窗口内接收的回复可延迟消费，消费时样本仍须在 20 秒新鲜度内。最近尝试区分网络操作失败、超时、拒绝、取消和确认。迟到或无归属报文不能覆盖本轮结果，最近成功同步独立保留。取消先撤销请求归属，再尝试投递 PCB 清理。每个 PCB 建立前须成功安排独立于时钟对象的到期清理。ESP Timer 回调只非阻塞投递预分配消息，队列满约 100 毫秒后重试。TCP/IP 任务复核当前 PCB 的截止时间并负责释放。正常同步间隔一小时，失败或待复核时会话发起间隔至少 30 秒。断网或同步失败保留同次启动已确认的时间线。相差不超过一秒的回复可校准，小幅回拨时保持已发布时间。更大的正向或反向调整撤销 UTC，须两个独立有效请求的回复推进一致且相隔至少 15 秒才能重新确认。
 - [Esp32Network](../src/platform/esp32/network/Esp32Network.h) 使用固定 SDK 的 STA 停止清理及再次启动事件隔离连接。默认处理器先释放 DHCP 和旧接口状态，新的 STA_START 才允许下一次连接。停启确认等待超过两秒时隔离旧事件，先确认射频已停止并清理旧 DHCP，再卸载 Wi-Fi 驱动并通过默认事件队列的 FIFO 确认旧事件已处理。随后重建接口和驱动，等待新的启动确认。失败恢复最多尝试三次，失败后至少间隔两秒。耗尽后保留故障，由可信调用方显式调用 `begin()` 重新启用恢复，服务轮询逐步推进。过程保留驱动凭据，不重启设备。依据见 [固定 SDK 的网络接口清理](https://github.com/espressif/esp-idf/blob/f56bea3d1f/components/esp_netif/lwip/esp_netif_lwip.c#L1245) 及 [Wi-Fi 停启接口](https://docs.espressif.com/projects/esp-idf/en/v5.5.2/esp32s3/api-reference/network/esp_wifi.html)。
 - STA 的 20 秒连接期限按锁内一致的观察时刻与 DHCP 首次赋址时刻判断。截止相等视为超时，截止前赋址允许延迟轮询，排队的 GOT_IP 和延迟的 LOST_IP 不参与判断。上线及关闭 AP 前仍核对当前 STA 关联和实际 IPv4。失败后按 2 秒起始并逐步增加到 60 秒重试，连通后重置退避。保存失败停止尝试未确认的配置，已保存但射频启动失败单独报告。Wi-Fi 驱动独立保存 STA 凭据。
-- 可信调用方先核实请求来源与授权，再从服务端配网授权上下文传入编号。每次新授权使用严格递增的非零编号，重试复用编号。窗口内同编号及参数开启保持幂等。AP 提交走 `configureStationFromProvisioning()`，在射频操作和保存前核验当前编号、状态及单调期限。已认证的局域网管理员走 `configureStationAsAdministrator()`，其配置权限独立于临时窗口。AP 凭据仅存 RAM。十分钟截止、新 STA 有效获址或主动撤销均终止配网资格并触发关闭。关闭可切回 STA 或停整个射频，STA 确认未完成时也允许后者。失败保留故障和可能仍开启的状态，自动关闭尝试最多三次，间隔至少两秒，随后可显式重试。关闭协议与物理射频停止时延需分别验证。授权创建、凭据交付及配网交互由后续阶段接入。
+- 可信调用方先核实请求来源与授权，再从服务端配网授权上下文传入编号。每次新授权使用严格递增的非零编号，重试复用编号。窗口内同编号及参数开启保持幂等。AP 提交走 `configureStationFromProvisioning()`，在射频操作和保存前核验当前编号、状态及单调期限。已认证的局域网管理员走 `configureStationAsAdministrator()`，其配置权限独立于临时窗口。AP 凭据仅存 RAM。十分钟截止、新 STA 有效获址或主动撤销均终止配网资格并触发关闭。关闭可切回 STA 或停整个射频，STA 确认未完成时也允许后者。失败保留故障和可能仍开启的状态，自动关闭尝试最多三次，间隔至少两秒，随后可显式重试。关闭协议与物理射频停止时延需分别验证。授权创建与配网凭据交付见设备端访问约定。
 - 装配时由同一普通服务上下文先推进 Wi-Fi 和 SNTP，使用 STA 的 IPv4 就绪状态作为发起 SNTP 的条件。收到 `Esp32Clock::takeUtcConfirmation()` 的一次性新事件时，先把它传给 `LittleFsHistory::confirmCleanupUtc()`，再用普通 `now()` 样本推进历史维护。确认事件带有从已确认时间线推算的当前 UTC 和对应单调时刻。网络状态和普通采样不会生成确认事件。网络不可用、SNTP 无应答、UTC 失效、存储故障及灌溉锁定分别处理，日界与额度保护沿用 Core。
 
 ## REST API 规划
 
-接口使用 `/api/v1/`，API 版本独立于固件版本。HTTP 和 JSON 转换由 Web 层处理。业务及访问约束见[产品规范](PRODUCT_SPEC.md)。下表包含 M3 的整体接口规划，已实现的范围见[模拟端契约](#windows-模拟端契约)。
+接口使用 `/api/v1/`，API 版本独立于固件版本。HTTP 和 JSON 转换由 Web 层处理。业务及访问约束见[产品规范](PRODUCT_SPEC.md)。下表包含 M3 的整体接口规划，已实现的范围见[共享业务契约](#共享业务契约)。
 
 | 方法 | 路径（相对 `/api/v1`） | 用途 |
 | --- | --- | --- |
@@ -119,9 +119,9 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 - 手动及分组请求使用唯一请求 ID，HTTP `202` 表示已受理。重试须复用原 ID 和原剂量内容，分组使用首次提交的分组 ID 和有序剂量列表。相同内容返回原请求状态或结果，内容冲突拒绝。自动重试限于[请求凭据保留期](PRODUCT_SPEC.md#灌溉规则)，期限外应由用户确认后创建新请求。
 - 配置和控制接口遵循[访问规范](PRODUCT_SPEC.md#访问与首版范围)。业务 API 禁止返回真实 Wi-Fi 密码，并仅开放用户业务配置。物理引脚和设备地址由 `BoardProfile` 管理。
 
-### Windows 模拟端契约
+### 共享业务契约
 
-`simulator/` 组装同一 Core 和 Application，使用 Winsock 回环 HTTP、模拟采集和虚拟泵。UTC 取 Windows 时间与已保存模拟 UTC 中较晚者，后续与单调时间一起随 `steady_clock` 推进。调整倍速保留原时刻，正常退出保存 `clock.utc`。泵生成内存事件，事件时刻遵从许可的单调截止时间和优先停止。核心快照沿用 PHCF、PHRT 和原有业务模型，使用独占运行目录、同目录临时文件、刷新和原子替换。首次初始化先写入授权种子，再提供两盆示例配置，Application 完成初始化及日期记账。Windows 模拟器直接提供唯一的 `frontend/` 资源。ESP32 Web 装配及设备认证随后续阶段接入。
+`src/web/` 共用业务路由、数据字段和错误码。Windows 使用 Winsock 回环 HTTP、模拟采集和虚拟泵。UTC 取 Windows 时间与已保存模拟 UTC 中较晚者，后续与单调时间一起随 `steady_clock` 推进。调整倍速保留原时刻，正常退出保存 `clock.utc`。核心快照沿用 PHCF、PHRT 和原有业务模型，使用独占运行目录、同目录临时文件、刷新和原子替换。首次初始化先写入授权种子，再提供两盆示例配置，Application 完成初始化及日期记账。设备端从 ESP32 适配器获得真实时钟、采样及 LittleFS 历史。
 
 | 方法及路径 | 主要响应和操作 |
 | --- | --- |
@@ -133,7 +133,7 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 | POST `/sensors/calibration`、`/pumps/calibration` | 探头用 `dryRaw`、`wetRaw`、`rawAdcCounts` 预览换算。水泵用 `collectedVolumeMl`、`durationMs` 计算流量。计算无副作用，配置仍通过实体接口保存。 |
 | POST `/irrigation/preview`、`/irrigation/requests` | 单区参数为 `zoneId`、`targetVolumeMl`。组参数为 `groupId`、按成员顺序的 `orderedDosesMl`。预览返回总剂量和计算时长。执行还需 `requestId` 并经过完整规则。新受理返回 202，相同重试返回 200，编号冲突返回 409。 |
 | GET `/irrigation/requests?requestId=…` | 查询同一凭据，`stage` 为 `accepted`、`in_progress` 或 `ended`。可靠结算后才返回最终 `result`。找不到凭据时返回 404。 |
-| GET `/irrigation/status` | 当前 `phase`、活动计划及来源、虚拟泵剩余时长和运行中估算量、`automaticPaused`、`fault`、停泵确认、保存状态及活动分组的成员游标。 |
+| GET `/irrigation/status` | 当前 `phase`、活动计划及来源、可用的剩余时长和运行中估算量、`outputAvailable`、`automaticPaused`、`fault`、停泵确认、保存状态及活动分组的成员游标。 |
 | POST `/irrigation/stop`、`/irrigation/resume`、`/irrigation/unlock` | 请求优先停止并暂停自动、恢复自动、或解除故障锁定。请求体为 `{}`。202 后读取执行状态确认结果。 |
 | GET `/history/irrigation` | `records` 按执行 ID 倒序，每页最多 50 条，使用 `nextBeforeExecutionId` 作为 `beforeExecutionId` 查询参数。首页可发出 `latestPerZone=1` 请求，取得每个分区的最新记录。 |
 | GET、PUT `/settings` | 读取或更新 `sampleIntervalMs`、`dashboardRefreshMs`、`historySampleIntervalMs`、`utcOffsetMinutes`、`autoWindowEnabled`、`autoStartMinute`、`autoEndMinute`，结束支持 1440。 |
@@ -143,6 +143,13 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 | POST `/simulation/shutdown` | 仅 Windows 模拟端。以 `{}` 请求正常进程退出。 |
 
 字段使用 camelCase，枚举与 `error.code` 使用 snake_case。请求和执行 ID 使用十进制字符串，实体 ID 使用数值。未记录的时间或未知估算量保留 `null`，真实零值为 `0`。参数或业务限额不符返回 422，资源忙及故障冲突返回 409，时间、账本或存储不可用返回 503。写接口要求 JSON，单请求体限 4 KiB。Windows 只接受对应回环 Host 及同源 Origin，供本机试用。
+
+### 设备端访问约定
+
+- PlatformIO 从同一 `frontend/` 生成可复现的 gzip 静态资源，随应用镜像写入 Flash。设备按类型提供本机资源，使用 `Cache-Control: no-store` 及时加载新固件的页面。模拟输入模块仅由 Windows 服务提供。Arduino WebServer 提供监听和响应头，设备适配在接收层限制请求行、首部、请求体及收发时长，逐段以非阻塞方式处理单个连接。持久化和有界历史读取由应用循环负责，停泵与最大时限由独立控制路径和定时机制维持。
+- 从临时 AP 的实际本地地址只开放配网页及其资源，允许 `POST /api/v1/network/provision` 提交 `ssid`、`password`、`code`。诊断串口开户并打开已有的限时 WPA2 AP，随机配网码绑定该窗口授权。应用配置前重新检查授权与空闲状态。切换完成后使用 STA 地址。安装与操作见[首次设备 Web 试用](DEVELOPMENT.md#首次设备-web-试用)。
+- STA 页面、监控、配置、历史和灌溉全部需要 `admin` 的 HTTP Basic 认证。首个密码只能由诊断构建在 USB 串口设置。NVS 存独立随机盐和 PBKDF2-HMAC-SHA256 验证值。设备逐次检查请求的 Host，写请求须携带精确同源 Origin。网络状态 `GET /api/v1/network/status` 返回 `stationState`、可空 `stationIp`、`stationIssue`、`stationConfigured` 及可能存在的 `lastSaveResult`。认证后可 `PUT /api/v1/network/station` 提交 `ssid`、`password`。两条配网写请求以 202 表示接收待应用，连接及保存结果以实际网络状态为准。
+- 设备主状态报告真实 `networkState`、`stationIp` 和 `networkIssue`，缺测保持真实的缺失或失败状态。未标定但有效的原始探头读数可用于采集干湿点。真实泵输出禁用时，新灌溉请求返回 503 与 `output_disabled`，已有请求凭据仍可查询，停止仍可暂停自动。设备历史查询最多扫描 128 个目录项，读取最多 8 个文件各自末尾的 8 KiB。超过查询范围时以 `limited` 提示。
 
 ## 已确认的架构决策
 

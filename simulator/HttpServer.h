@@ -1,6 +1,7 @@
 #pragma once
 
 #include <winsock2.h>
+#include "web/WebApi.h"
 
 #include <chrono>
 #include <functional>
@@ -10,17 +11,8 @@
 
 namespace planthub::simulator {
 
-struct Request {
-    std::string method;
-    std::string target;
-    std::string body;
-};
-
-struct Response {
-    int status;
-    std::string body;
-    const char* contentType = "application/json; charset=utf-8";
-};
+using web::Request;
+using web::Response;
 
 class HttpServer {
 public:

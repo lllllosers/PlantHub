@@ -66,7 +66,7 @@ enum class Rejection {
     None, InvalidConfig, NotReady, InvalidRequest, ModeMismatch, InvalidTime, CrossesMidnight,
     CriticalState, SaveFailed, FaultLocked, AutoPaused, Busy, StaleTrigger, Cooling,
     SingleLimit, DailyLimit, Duration, ClockRange, BindingChanged, Capacity, Duplicate, RequestConflict,
-    OutsideAutoWindow,
+    OutsideAutoWindow, OutputDisabled,
 };
 
 struct Decision {

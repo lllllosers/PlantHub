@@ -47,6 +47,7 @@ void IrrigationService::load(core::ClockSample now) {
                 runtimeStatus_ = LoadStatus::Corrupt;
                 engine_.reset();
             } else {
+                confirmed_ = snapshot.critical;
                 initializingSnapshot_ = snapshot.initializing;
                 for (const auto& receipt : snapshot.critical.manualReceipts) {
                     if (receipt.stage != core::RequestStage::Ended) {
@@ -166,6 +167,9 @@ core::Decision IrrigationService::requestGate(core::RequestId id) const {
     if (std::any_of(receipts.begin(), receipts.end(), [id](const auto& item) { return item.requestId == id; })) {
         // 已有凭据交给 Core 核对。可靠保存的限制继续约束新请求。
         return {};
+    }
+    if (!pump_.outputAvailable()) {
+        return {core::Rejection::OutputDisabled};
     }
     if (resumePending_ || unlockPending_ || purging_) {
         return {saveFailed_ ? core::Rejection::SaveFailed : core::Rejection::CriticalState};
@@ -299,6 +303,7 @@ void IrrigationService::finishSave() {
             stopAll();
         }
     } else {
+        confirmed_ = saving_->snapshot.critical;
         lastFailureMs_.reset();
         purging_ = false;
         if (engine_->stateReliable()) {
@@ -342,7 +347,7 @@ void IrrigationService::drive(core::ClockSample now) {
     }
     if (boot_ == BootStatus::Ready && !resumePending_ && !unlockPending_ && !saveFailed_) {
         expireReceipts(now);
-        if (!purging_ && eventsDrained_ && pump_.allPumpsVerifiedOff()) {
+        if (pump_.outputAvailable() && !purging_ && eventsDrained_ && pump_.allPumpsVerifiedOff()) {
             const auto& config = configuration_.current()->config;
             if (engine_->phase() == core::Phase::Preparing && engine_->stateReliable()) {
                 refresh(clock_.now());

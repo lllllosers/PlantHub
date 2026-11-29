@@ -10,6 +10,7 @@
 #include "platform/esp32/network/Esp32Network.h"
 #include "platform/esp32/storage/LittleFsHistory.h"
 #include "platform/esp32/storage/NvsStores.h"
+#include "platform/esp32/web/DeviceWeb.h"
 
 static_assert(__cplusplus == 201703L, "PlantHub requires C++17");
 
@@ -45,7 +46,8 @@ struct Services {
     platform::Esp32Network network;
     application::IrrigationScheduler scheduler{capabilities(), deviceClock, sensors, pumpController(),
                                                config, runtime, history};
-    platform::DeviceConsole console{scheduler, bus, sensors, pumpController(), network, deviceClock, history};
+    platform::DeviceWeb web{scheduler, deviceClock, network, pumpController(), history};
+    platform::DeviceConsole console{scheduler, bus, sensors, pumpController(), network, deviceClock, history, web};
     std::optional<core::MonotonicMs> lastTick;
 };
 
@@ -64,6 +66,7 @@ void setup() {
     device.bus.begin();
     device.history.mount();
     device.network.begin(platform::Esp32Clock::monotonicMs());
+    device.web.start();
 }
 
 void loop() {
@@ -83,5 +86,6 @@ void loop() {
         }
     }
     device.console.service();
+    device.web.service();
     delay(20);
 }

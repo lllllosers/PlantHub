@@ -251,27 +251,19 @@ bool HostStorage::Configuration::save(const app::ConfigSnapshot& snapshot) {
 }
 
 app::LoadResult<app::RuntimeSnapshot> HostStorage::Runtime::load() {
-    auto result = loadSnapshot(path, p::maxRuntimeBytes, p::decodeRuntime);
-    if (result.snapshot) {
-        confirmed_ = result.snapshot->critical;
-    }
-    return result;
+    return loadSnapshot(path, p::maxRuntimeBytes, p::decodeRuntime);
 }
 
 void HostStorage::Runtime::startSave(SaveId id, const app::RuntimeSnapshot& snapshot) {
-    saving_ = std::async(std::launch::async, [this, id, candidate = app::RuntimeSnapshot(snapshot)]() mutable {
-        const auto bytes = p::encodeRuntime(candidate);
-        return WriteResult{{id, bytes && persist(path, *bytes)}, std::move(candidate.critical)};
+    saving_ = std::async(std::launch::async, [this, id, snapshot] {
+        const auto bytes = p::encodeRuntime(snapshot);
+        return app::SaveCompletion{id, bytes && persist(path, *bytes)};
     });
 }
 
 std::optional<app::SaveCompletion> HostStorage::Runtime::pollSave() {
     if (saving_.valid() && saving_.wait_for(milliseconds(0)) == std::future_status::ready) {
-        auto written = saving_.get();
-        if (written.completion.reliable) {
-            confirmed_ = std::move(written.state);
-        }
-        return written.completion;
+        return saving_.get();
     }
     return {};
 }

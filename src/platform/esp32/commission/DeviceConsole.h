@@ -10,11 +10,15 @@
 
 namespace planthub::platform {
 
+class DeviceWeb;
+
 class DeviceConsole {
 public:
     DeviceConsole(application::IrrigationScheduler& app, WireSensorBus& bus, application::SensorSource& sensors,
-                  Esp32PumpController& pumps, Esp32Network& network, Esp32Clock& clock, LittleFsHistory& history)
-        : app_(app), bus_(bus), sensors_(sensors), pumps_(pumps), network_(network), clock_(clock), history_(history) {}
+                  Esp32PumpController& pumps, Esp32Network& network, Esp32Clock& clock, LittleFsHistory& history,
+                  DeviceWeb& web)
+        : app_(app), bus_(bus), sensors_(sensors), pumps_(pumps), network_(network), clock_(clock), history_(history),
+          web_(web) {}
 
     void begin();
     void service();
@@ -37,7 +41,10 @@ private:
     Esp32Network& network_;
     Esp32Clock& clock_;
     LittleFsHistory& history_;
+    DeviceWeb& web_;
     bool bootReported_ = false;
+    std::uint32_t printedStation_ = 0;
+    std::optional<StationConfigResult> printedStationResult_;
 };
 
 }  // namespace planthub::platform

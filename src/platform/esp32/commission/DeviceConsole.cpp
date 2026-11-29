@@ -1,4 +1,5 @@
 #include "platform/esp32/commission/DeviceConsole.h"
+#include "platform/esp32/web/DeviceWeb.h"
 
 #include "platform/devices/RevBSensors.h"
 #include "platform/esp32/storage/NvsStores.h"
@@ -66,7 +67,7 @@ void testPsram(Print& out) {
 }
 
 constexpr char commands[] =
-    "H1 COMMANDS: STATUS | PSRAM TEST | I2C SCAN | SENSORS READ | AP START <password> | AP STOP | "
+    "COMMISSION COMMANDS: STATUS | PSRAM TEST | I2C SCAN | SENSORS READ | WEB ADMIN <password> | AP START <password> | AP STOP | "
     "PROVISION NEW STORAGE | FORMAT NEW LITTLEFS";
 #endif
 
@@ -129,6 +130,25 @@ void DeviceConsole::status(Print& out) {
 }
 
 void DeviceConsole::service() {
+    const auto station = network_.status().stationIPv4;
+    const auto address = station ? station->ip.addr : 0;
+    if (address != printedStation_) {
+        printedStation_ = address;
+        if (address) {
+            const auto text = IPAddress(address).toString();
+            Serial0.printf("WEB http://%s/ admin=%s\n", text.c_str(), web_.adminReady() ? "ready" : "unavailable");
+            usbConsole().printf("WEB http://%s/ admin=%s\n", text.c_str(), web_.adminReady() ? "ready" : "unavailable");
+        }
+    }
+    const auto result = web_.lastStationResult();
+    if (result != printedStationResult_) {
+        printedStationResult_ = result;
+        if (result) {
+            constexpr const char* outcomes[]{"invalid", "unauthorized", "unavailable", "save_failed", "saved_offline", "applied"};
+            Serial0.printf("WEB STA %s\n", outcomes[static_cast<unsigned>(*result)]);
+            usbConsole().printf("WEB STA %s\n", outcomes[static_cast<unsigned>(*result)]);
+        }
+    }
     if (!bootReported_ && (app_.irrigation().bootStatus() != BootStatus::WaitingForPumps ||
                           Esp32Clock::monotonicMs() >= 3'000)) {
         bootReported_ = true;
@@ -224,6 +244,16 @@ void DeviceConsole::command(Stream& out, std::string_view line) {
         out.println(network_.stopProvisioning(Esp32Clock::monotonicMs()) ? "OK AP STOPPED" : "ERR AP STOP FAILED");
         return;
     }
+    constexpr std::string_view webAdmin = "WEB ADMIN ";
+    if (line.substr(0, webAdmin.size()) == webAdmin) {
+        if (pumps_.outputsDisabled() && pumps_.allPumpsVerifiedOff() &&
+            app_.irrigation().bootStatus() == BootStatus::Ready && web_.enrollAdmin(line.substr(webAdmin.size()))) {
+            out.println("OK WEB ADMIN READY");
+        } else {
+            out.println("ERR WEB ADMIN REJECTED; CHECK STORAGE, PUMP AND PASSWORD");
+        }
+        return;
+    }
     constexpr std::string_view apStart = "AP START ";
     if (line.substr(0, apStart.size()) == apStart) {
         char ssid[24];
@@ -231,6 +261,11 @@ void DeviceConsole::command(Stream& out, std::string_view line) {
         const auto secret = line.substr(apStart.size());
         if (network_.startProvisioning(++authorization_, ssid, secret, Esp32Clock::monotonicMs())) {
             out.printf("OK AP STARTED ssid=%s; EXPIRES IN 10 MINUTES\n", ssid);
+            if (web_.adminReady()) {
+                if (const auto* code = web_.authorizeProvisioning(authorization_)) {
+                    out.printf("WEB PROVISION CODE %s\n", code);
+                }
+            }
         } else {
             out.println("ERR AP START REJECTED; CHECK STATUS OR STOP EXISTING AP");
         }

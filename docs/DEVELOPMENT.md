@@ -24,6 +24,13 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 优先复用同一工具链及项目库缓存。迁移时在目标目录重建 `penv` 并重新绑定含本机路径的工具。新环境通过固件冷构建及 Native 测试后，隔离旧根目录并复验，再由项目负责人确认清理。保留正式工具链与 `.pio/` 的有效缓存。
 
+设备 Web 依赖 ADR-004 指定的 ArduinoJson 7，项目固定 `7.4.3`。若两个固件目标的 `.pio/libdeps/<环境>/ArduinoJson/src/ArduinoJson.h` 缺失，由负责人在项目根目录手动安装。[ArduinoJson 7 安装说明](https://arduinojson.org/v7/how-to/install-arduinojson/) · [版本记录](https://arduinojson.org/v7/revisions/)
+
+```powershell
+$plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
+& $plantHubPio pkg install -e planthub_rev_b -e planthub_rev_b_commission -l 'bblanchon/ArduinoJson@7.4.3' --no-save
+```
+
 ## 构建与验证
 
 ```powershell
@@ -32,7 +39,7 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 & $plantHubPio test -e native
 ```
 
-- `planthub_rev_b` 链接完整设备入口及 Core、Application、传感器、FreeRTOS 泵控、NVS、LittleFS、时钟与 Wi-Fi。构建工具提供完整入口的 Flash 和静态 RAM 数据，动态内存、栈余量和 PSRAM 使用以实物测量为准。原最小入口数据仅为历史基线。
+- `planthub_rev_b` 链接完整设备入口及 Core、Application、传感器、FreeRTOS 泵控、NVS、LittleFS、时钟、Wi-Fi 与设备 Web。构建工具提供完整入口的 Flash 和静态 RAM 数据，动态内存、栈余量和 PSRAM 使用以实物测量为准。原最小入口数据仅为历史基线。
 - `native` 编译正式 `src/core/`、`src/application/`、可移植存储和网络时钟逻辑，运行 `test/native/` 下的 Unity 测试。`test_application/` 以模拟时钟、设备和存储验证两盆植物闭环及安全门控。`test_storage/` 注入持久化各阶段的结果，验证正式恢复决策。`test_network/` 验证连接退避、UTC 信任、历史确认和离线灌溉门控。真实 Wi-Fi、SNTP、NVS、LittleFS 和 FreeRTOS 的运行行为仍需上板验证。
 - 两个环境都通过编译期断言核验 C++17。固件使用 `-std=gnu++17`，以支持 ESP-IDF 头文件的 `typeof` 和 FreeRTOS 的可变参数宏扩展。Native 使用 `-std=c++17` 验证可移植源码。固件构建须检查 APP 限额、Flash/RAM 和警告，使用框架分区工具核对 [分区文件](../partitions.csv) 及生成的表。主机测试须检查编译器、测试计数及实际编译的源码。
 - 工具链迁移验收先执行 `& $plantHubPio run -e planthub_rev_b -e native -t clean` 清理两项构建产物，再运行上面的构建和测试，核对实际编译命令。保留 `.pio/libdeps/` 中的项目库缓存。
@@ -80,6 +87,28 @@ if ($LASTEXITCODE -ne 0) { throw 'Normal upload failed' }
 ```
 
 上述上传使用原分区表及应用镜像，NVS 和 LittleFS 数据分区保留。初始化与恢复过程禁止使用 `erase` 或 `uploadfs`。
+
+## 首次设备 Web 试用
+
+以下步骤用于已完成 H1 的 Rev B。经负责人授权烧录后，保持仅 USB 供电并断开泵动力。先确认 H1 的存储与实际启动分区。全新板按[首次存储初始化与 H1 诊断](#首次存储初始化与-h1-诊断)准备。已有设备升级保留原分区布局、NVS 和 LittleFS，挂载异常按原恢复流程核查。
+
+1. 核对串口设备和启动日志。下面的 `0x10000` 只适用于确认当前从原 Rev B `app0` 启动的设备。`app0` 与 `app1` 各为 4 MiB，其他启动槽或布局应先核对实际地址和镜像适用性。以下命令只写已核对的应用槽。
+
+   ```powershell
+   $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
+   $plantHubPython = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'
+   $plantHubPort = Read-Host '输入已核对的 ESP32 串口'
+   & $plantHubPio run --disable-auto-clean -e planthub_rev_b_commission -e planthub_rev_b
+   if ($LASTEXITCODE -ne 0) { throw 'Rev B build failed' }
+   & $plantHubPython -m esptool --chip esp32s3 --port $plantHubPort write-flash 0x10000 .pio/build/planthub_rev_b_commission/firmware.bin
+   if ($LASTEXITCODE -ne 0) { throw 'Application update failed' }
+   & $plantHubPio device monitor --port $plantHubPort --baud 115200 --eol LF
+   ```
+
+2. 用 `STATUS` 确认应用 `ready`、泵输出禁用。在无回显的 USB 串口发送 `WEB ADMIN <自选的管理员密码>`。密码要求 12～64 个非空格的可打印 ASCII 字符。成功后管理员账户为 `admin`，已有管理员的设备直接沿用原密码。若已有可用 STA 配置，直接用串口报告的设备地址访问。
+3. 需要配网时，发送 `AP START <自选的 WPA2 密码>`，从串口取得临时 AP 名称、地址和一次性配网码。手机或电脑加入此 AP，在浏览器打开该 AP 的 HTTP 地址，输入家庭 Wi-Fi 信息和配网码。页面显示请求受理后继续看串口，确认 STA 获得 IP。获址后的临时 AP 按原规则关闭，也可在现场用 `AP STOP` 提前结束。
+4. 让客户端加入同一受信任的家庭局域网，打开串口报告的 `http://<STA 地址>/`，在浏览器提示中输入 `admin` 和自选密码。核对诊断、传感器、配置、停止后的自动暂停状态和现有历史。新灌溉在真实输出禁用期间明确拒绝。记录实际 AP 关闭、重启重连和历史保留结果。HTTP Basic 用于现场可信局域网，避免访客网络和路由器端口转发。
+5. 退出串口监视器。在同一已核对的应用槽以同样方式更新 `planthub_rev_b/firmware.bin` 并复查。日常固件使用已存网络和管理员凭据，需现场重开配网时再使用诊断构建。应用升级禁止使用全片擦除、存储初始化或 `uploadfs` 代替。
 
 ## Windows 模拟器
 

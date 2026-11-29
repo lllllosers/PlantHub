@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PlantHub 家庭 Wi-Fi 配网</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/provision.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <div class="heading"><h1>连接家庭 Wi-Fi</h1></div>
+    <form class="card" id="provision-form">
+      <p class="description">填入串口显示的本次配网码。设备收到配置后会尝试连接家庭网络并关闭临时热点。</p>
+      <label class="section">配网码<input name="code" required autocomplete="off" maxlength="32" spellcheck="false"></label>
+      <label class="section">家庭 Wi-Fi 名称<input name="ssid" required maxlength="32" autocomplete="off"></label>
+      <label class="section">家庭 Wi-Fi 密码<input name="password" type="password" maxlength="64" autocomplete="new-password"></label>
+      <div class="actions"><button>连接家庭 Wi-Fi</button></div>
+      <p class="feedback" id="provision-feedback" role="status" hidden></p>
+    </form>
+  </main>
+</body>
+</html>

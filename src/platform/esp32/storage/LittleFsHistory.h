@@ -28,8 +28,9 @@ public:
 
     bool confirmCleanupUtc(core::ClockSample confirmed) { return clock_.confirmUtc(confirmed); }
     HistoryStatus maintain(const core::SystemConfig& config, core::ClockSample now);
-    bool list(HistoryKind kind, const FileVisitor& visit) const;
-    bool stream(HistoryKind kind, std::string_view filename, const ChunkVisitor& visit) const;
+    bool list(HistoryKind kind, const FileVisitor& visit, std::optional<std::size_t> entryLimit = {}) const;
+    bool stream(HistoryKind kind, std::string_view filename, const ChunkVisitor& visit,
+                std::optional<std::size_t> tailBytes = {}) const;
 
 private:
     HistoryStatus append(HistoryKind kind, std::optional<core::UtcSeconds> utc,

@@ -1,8 +1,7 @@
 #include "HttpServer.h"
+#include "web/HttpInput.h"
 
 #include <algorithm>
-#include <charconv>
-#include <cctype>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -11,51 +10,11 @@ namespace planthub::simulator {
 namespace {
 
 constexpr auto maxHeaders = 8192u;
-constexpr auto maxBody = 4096u;
 constexpr auto maxClients = 16u;
-using Headers = std::map<std::string, std::string>;
 
 bool nonBlocking(SOCKET socket) {
     u_long enabled = 1;
     return ioctlsocket(socket, FIONBIO, &enabled) == 0;
-}
-
-std::string_view trim(std::string_view text) {
-    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
-        text.remove_prefix(1);
-    }
-    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
-        text.remove_suffix(1);
-    }
-    return text;
-}
-
-std::optional<Headers> parseHeaders(std::string_view raw) {
-    Headers headers;
-    while (!raw.empty()) {
-        const auto lineEnd = raw.find("\r\n");
-        const auto line = raw.substr(0, lineEnd);
-        const auto colon = line.find(':');
-        if (!colon || colon == std::string_view::npos) {
-            return {};
-        }
-        std::string name(line.substr(0, colon));
-        for (auto& ch : name) {
-            const auto byte = static_cast<unsigned char>(ch);
-            if (!std::isalnum(byte) && ch != '-') {
-                return {};
-            }
-            ch = static_cast<char>(std::tolower(byte));
-        }
-        if (!headers.emplace(name, trim(line.substr(colon + 1))).second) {
-            return {};
-        }
-        if (lineEnd == std::string_view::npos) {
-            break;
-        }
-        raw.remove_prefix(lineEnd + 2);
-    }
-    return headers;
 }
 
 const char* reason(int status) {
@@ -85,70 +44,13 @@ std::string wire(const Response& response) {
            "\r\nContent-Length: " + std::to_string(response.body.size()) + "\r\n\r\n" + response.body;
 }
 
-Response failure(int status, const char* code) {
-    return {status, std::string(R"({"error":{"code":")") + code + R"("}})"};
-}
-
 std::optional<Response> dispatch(std::string_view input, const std::string& host, const std::string& origin,
                                  const std::function<Response(const Request&)>& handle) {
-    const auto headersEnd = input.find("\r\n\r\n");
-    if (headersEnd > maxHeaders) {
-        if (input.size() > maxHeaders) {
-            return failure(431, "headers_too_large");
-        }
-        return {};
-    }
-    const auto firstLineEnd = input.find("\r\n");
-    const auto firstLine = input.substr(0, firstLineEnd);
-    const auto space = firstLine.find(' ');
-    const auto lastSpace = firstLine.rfind(' ');
-    if (space == lastSpace || firstLine.substr(lastSpace + 1) != "HTTP/1.1") {
-        return failure(400, "invalid_request");
-    }
-    const auto target = firstLine.substr(space + 1, lastSpace - space - 1);
-    if (target.empty() || target.front() != '/' || target.size() > 512 ||
-        target.find_first_of(" \t\r\n#") != std::string_view::npos) {
-        return failure(400, "invalid_request_target");
-    }
-    const auto method = firstLine.substr(0, space);
-    const auto headers = parseHeaders(firstLineEnd == headersEnd ? std::string_view{} :
-                                      input.substr(firstLineEnd + 2, headersEnd - firstLineEnd - 2));
-    if (!headers || headers->count("transfer-encoding")) {
-        return failure(400, "invalid_headers");
-    }
-    const auto requestedHost = headers->find("host");
-    const auto requestedOrigin = headers->find("origin");
-    if (requestedHost == headers->end() || requestedHost->second != host ||
-        (requestedOrigin != headers->end() && requestedOrigin->second != origin)) {
-        return failure(403, "invalid_origin");
-    }
-
-    std::size_t length = 0;
-    if (const auto it = headers->find("content-length"); it != headers->end()) {
-        const auto end = it->second.data() + it->second.size();
-        const auto parsed = std::from_chars(it->second.data(), end, length);
-        if (parsed.ec != std::errc{} || parsed.ptr != end) {
-            return failure(400, "invalid_content_length");
-        }
-    }
-    if (length > maxBody) {
-        return failure(413, "body_too_large");
-    }
-    if (method == "POST" || method == "PUT" || method == "DELETE") {
-        const auto type = headers->find("content-type");
-        if (type == headers->end() || trim(std::string_view(type->second).substr(0, type->second.find(';'))) !=
-                                          "application/json") {
-            return failure(415, "json_required");
-        }
-    }
-    const auto body = input.substr(headersEnd + 4);
-    if (body.size() < length) {
-        return {};
-    }
-    if (body.size() != length) {
-        return failure(400, "invalid_content_length");
-    }
-    return handle({std::string(method), std::string(target), std::string(body)});
+    const auto parsed = web::parseHttp(input, maxHeaders);
+    if (!parsed) return {};
+    if (parsed->error) return *parsed->error;
+    if (!web::validOrigin(*parsed, host, origin, false)) return web::httpError(403, "invalid_origin");
+    return handle(parsed->request);
 }
 
 }  // namespace

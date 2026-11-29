@@ -3,7 +3,7 @@
 #include <cctype>
 #include <cstdint>
 
-namespace planthub::simulator {
+namespace planthub::web {
 namespace {
 
 using Kind = Field::Kind;
@@ -176,4 +176,4 @@ std::optional<Fields> parseBody(std::string_view body) {
     return Parser(body).object();
 }
 
-}  // namespace planthub::simulator
+}  // namespace planthub::web

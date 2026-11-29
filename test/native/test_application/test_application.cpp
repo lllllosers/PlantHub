@@ -1,6 +1,9 @@
 #include "Simulation.h"
+#include "web/HttpInput.h"
+#include "web/WebAccess.h"
 
 using namespace simulation;
+namespace web = planthub::web;
 
 namespace {
 
@@ -51,6 +54,72 @@ void test_two_plants_from_reliable_configuration_to_monitored_manual_delivery() 
     TEST_ASSERT_TRUE(irrigation.requestManual(12, {2, 15}).previousResult == IrrigationResult::Completed);
     TEST_ASSERT_EQUAL_UINT32(90, *device.engine().remaining(1, 100));
     TEST_ASSERT_EQUAL_UINT32(85, *device.engine().remaining(2, 100));
+}
+
+void test_device_web_rejects_delivery_but_allows_preparation_and_priority_stop() {
+    Rig device;
+    auto config = twoPlants();
+    config.sampleIntervalMs = 1000;
+    config.zones[0].rule.mode = AutoMode::Scheduled;
+    config.zones[0].rule.schedule = {{301, 10}};
+    config.zones[1].rule.mode = AutoMode::Smart;
+    config.soilSensors[0].calibration.reset();
+    device.pump.outputEnabled = false;
+    device.configure(config);
+    const web::ApiContext context{device.app, device.clock, device.app.capabilities(),
+        {true, {}, {}}, {"device", "unavailable", "online", "192.0.2.1", "none", {}, {}, true},
+        [](auto, auto, bool) -> std::optional<web::HistoryPage> { return web::HistoryPage{}; }};
+    const auto raw = web::handleApi({"GET", "/api/v1/sensors/1/sample", ""}, context);
+    TEST_ASSERT_EQUAL(200, raw.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, raw.body.find("\"captureEligible\":true"));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, raw.body.find("\"status\":\"uncalibrated\""));
+    const auto manual = web::handleApi({"POST", "/api/v1/irrigation/requests",
+        R"({"requestId":"123","zoneId":1,"targetVolumeMl":10})"}, context);
+    TEST_ASSERT_EQUAL(503, manual.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, manual.body.find("output_disabled"));
+    expect(Rejection::OutputDisabled, device.irrigation().requestGroup(124, 1, {10, 10}));
+    for (int second = 0; second < 65; ++second) device.advance(1000, 3);
+    TEST_ASSERT_TRUE(device.pump.permits.empty());
+    TEST_ASSERT_TRUE(device.history.irrigation.empty());
+    TEST_ASSERT_TRUE(device.engine().state().manualReceipts.empty());
+    TEST_ASSERT_FALSE(device.engine().state().pending.has_value());
+    TEST_ASSERT_TRUE(device.engine().state().usage.empty());
+    TEST_ASSERT_EQUAL(404, web::handleApi({"GET", "/api/v1/simulation/sensors", ""}, context).status);
+    TEST_ASSERT_EQUAL(404, web::handleApi({"PUT", "/api/v1/simulation/clock", "{}"}, context).status);
+    const auto stopCount = device.pump.stops.size();
+    TEST_ASSERT_EQUAL(202, web::handleApi({"POST", "/api/v1/irrigation/stop", "{}"}, context).status);
+    TEST_ASSERT_EQUAL(stopCount + 1, device.pump.stops.size());
+    device.tick(5);
+    TEST_ASSERT_TRUE(device.irrigation().automaticPaused());
+    TEST_ASSERT_TRUE(device.runtime.stored.snapshot->critical.autoPaused);
+}
+
+void test_device_web_separates_ap_from_station_and_requires_same_origin_writes() {
+    using web::Interface;
+    constexpr std::uint32_t sta = 11, ap = 42;
+    TEST_ASSERT_TRUE(web::interfaceFor(sta, sta, 0, false) == Interface::Station);
+    TEST_ASSERT_TRUE(web::interfaceFor(sta, sta, ap, true) == Interface::Denied);
+    TEST_ASSERT_TRUE(web::interfaceFor(ap, sta, ap, true) == Interface::Provisioning);
+    TEST_ASSERT_TRUE(web::interfaceFor(ap, ap, ap, true) == Interface::Denied);
+    TEST_ASSERT_TRUE(web::interfaceFor(ap, sta, ap, false) == Interface::Denied);
+    TEST_ASSERT_FALSE(web::provisioningRoute("POST", "/api/v1/irrigation/stop"));
+    TEST_ASSERT_FALSE(web::provisioningRoute("GET", "/api/v1/settings"));
+    TEST_ASSERT_TRUE(web::provisioningRoute("POST", "/api/v1/network/provision"));
+    TEST_ASSERT_FALSE(web::provisioningRoute("GET", "/api/v1/network/provision"));
+
+    const auto request = web::parseHttp("POST /api/v1/irrigation/stop HTTP/1.1\r\nHost: 192.0.2.1\r\n"
+        "Origin: http://192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", 2048);
+    TEST_ASSERT_TRUE(request.has_value());
+    TEST_ASSERT_FALSE(request->error.has_value());
+    TEST_ASSERT_TRUE(web::validOrigin(*request, "192.0.2.1", "http://192.0.2.1", true));
+    TEST_ASSERT_FALSE(web::validOrigin(*request, "192.0.2.2", "http://192.0.2.1", true));
+    TEST_ASSERT_FALSE(web::validOrigin(*request, "192.0.2.1", "http://192.0.2.2", true));
+    const auto absent = web::parseHttp("PUT /api/v1/settings HTTP/1.1\r\nHost: 192.0.2.1\r\n"
+        "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", 2048);
+    TEST_ASSERT_FALSE(web::validOrigin(*absent, "192.0.2.1", "http://192.0.2.1", true));
+    const auto large = web::parseHttp("POST /api/v1/network/provision HTTP/1.1\r\nHost: 192.0.2.1\r\n"
+        "Content-Type: application/json\r\nContent-Length: 4097\r\n\r\n", 2048);
+    TEST_ASSERT_EQUAL(413, large->error->status);
 }
 
 void test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone() {
@@ -700,6 +769,8 @@ void tearDown() {}
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_two_plants_from_reliable_configuration_to_monitored_manual_delivery);
+    RUN_TEST(test_device_web_rejects_delivery_but_allows_preparation_and_priority_stop);
+    RUN_TEST(test_device_web_separates_ap_from_station_and_requires_same_origin_writes);
     RUN_TEST(test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone);
     RUN_TEST(test_smart_rejects_cached_and_failed_samples_and_restarts_after_config_change);
     RUN_TEST(test_auto_window_leaves_monitoring_history_and_manual_independent);
