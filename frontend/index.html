@@ -31,6 +31,7 @@
         <span id="connection" class="connection" data-tone="neutral">连接中</span>
         <button id="stop-all" class="danger" type="button"><svg aria-hidden="true"><use href="#stop-icon"></use></svg>停止灌溉</button>
       </div>
+      <p id="global-feedback" class="feedback" role="status" hidden></p>
     </header>
     <nav class="navigation" aria-label="主导航">
       <a href="#home"><svg aria-hidden="true"><use href="#home-icon"></use></svg>首页</a>
@@ -39,9 +40,24 @@
       <a href="#history"><svg aria-hidden="true"><use href="#history-icon"></use></svg>历史</a>
       <a href="#settings"><svg aria-hidden="true"><use href="#settings-icon"></use></svg>设置</a>
     </nav>
-    <p id="global-feedback" class="feedback" role="status" hidden></p>
     <main id="page" aria-label="PlantHub 内容"></main>
     <footer><span>PlantHub</span><span id="footer-mode"></span></footer>
   </div>
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form>
+      <div class="editor-header">
+        <h2 id="editor-title"></h2>
+        <button type="button" class="danger modal-stop">停止灌溉</button>
+      </div>
+      <p class="description"></p>
+      <p class="feedback modal-stop-feedback" role="status" hidden></p>
+      <div class="editor-fields"></div>
+      <p class="feedback editor-feedback" role="status" hidden></p>
+      <div class="actions">
+        <button type="button" class="secondary editor-close">取消</button>
+        <button type="submit" class="editor-save">保存</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

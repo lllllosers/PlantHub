@@ -75,12 +75,22 @@ app::ConfigSnapshot example() {
 
 }  // namespace
 
-HostClock::HostClock()
-    : start_(steady_clock::now()), utcAtStart_(duration_cast<milliseconds>(system_clock::now().time_since_epoch())) {}
+HostClock::HostClock(std::optional<core::UtcSeconds> lastUtc)
+    : anchor_(steady_clock::now()), utcAtStart_(std::max(
+        duration_cast<milliseconds>(system_clock::now().time_since_epoch()),
+        duration_cast<milliseconds>(seconds(lastUtc.value_or(0))))) {}
 
 core::ClockSample HostClock::now() const {
-    const auto ms = static_cast<MonotonicMs>(duration_cast<milliseconds>(steady_clock::now() - start_).count());
+    const auto ms = anchorMs_ + static_cast<MonotonicMs>(
+        duration_cast<milliseconds>((steady_clock::now() - anchor_) * rate_).count());
     return {ms, utcAt(ms)};
+}
+
+void HostClock::setRate(int rate) {
+    const auto real = steady_clock::now();
+    anchorMs_ += static_cast<MonotonicMs>(duration_cast<milliseconds>((real - anchor_) * rate_).count());
+    anchor_ = real;
+    rate_ = rate;
 }
 
 core::UtcSeconds HostClock::utcAt(core::MonotonicMs ms) const {
@@ -167,8 +177,15 @@ std::optional<MonotonicMs> HostPump::remainingMs() const {
     return now < *stopAt_ ? *stopAt_ - now : 0;
 }
 
+std::optional<double> HostPump::estimatedVolumeMl() const {
+    if (!active_) return {};
+    const auto elapsed = std::min(clock_.now().monotonicMs, *stopAt_) - active_->issuedAtMs;
+    return core::estimateVolumeMl(active_->plan.flowMlPerMin, static_cast<core::DurationMs>(elapsed));
+}
+
 HostStorage::HostStorage(const fs::path& directory, bool initialize)
-    : config(directory / "config.bin"), runtime(directory / "runtime.bin"), history(directory / "history") {
+    : config(directory / "config.bin"), runtime(directory / "runtime.bin"), history(directory / "history"),
+      clockPath_(directory / "clock.utc") {
     fs::create_directories(directory);
     const auto lockPath = directory / "run.lock";
     lock_ = CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
@@ -197,6 +214,26 @@ HostStorage::HostStorage(const fs::path& directory, bool initialize)
         CloseHandle(lock_);
         throw;
     }
+}
+
+std::optional<core::UtcSeconds> HostStorage::lastClockUtc() const {
+    if (!fs::exists(clockPath_)) return {};
+    std::ifstream file(clockPath_, std::ios::binary);
+    char bytes[24];
+    file.read(bytes, sizeof(bytes));
+    const auto end = bytes + file.gcount();
+    UtcSeconds utc = 0;
+    const auto parsed = std::from_chars(bytes, end, utc);
+    if (!file.eof() || parsed.ec != std::errc{} || parsed.ptr != end ||
+        utc <= 0 || utc >= 253402300800LL) {
+        throw std::runtime_error("Invalid saved simulation clock.");
+    }
+    return utc;
+}
+
+bool HostStorage::saveClockUtc(core::UtcSeconds utc) const {
+    const auto value = std::to_string(utc);
+    return persist(clockPath_, {value.begin(), value.end()});
 }
 
 HostStorage::~HostStorage() {
@@ -308,9 +345,11 @@ bool HostStorage::History::writeIrrigation(const IrrigationRecord& record) {
     return append(p::HistoryKind::Irrigation, record.startedAtUtcSeconds, p::irrigationCsv(record));
 }
 
-std::vector<std::string> HostStorage::History::irrigationRows(std::optional<ExecutionId> before, std::size_t limit) const {
+std::vector<std::string> HostStorage::History::irrigationRows(std::optional<ExecutionId> before, std::size_t limit,
+                                                              bool latestPerZone) const {
     const auto folder = directory / "irrigation";
     std::map<ExecutionId, std::string, std::greater<>> rows;
+    std::map<EntityId, ExecutionId> zoneLatest;
     if (!fs::exists(folder)) {
         return {};
     }
@@ -334,6 +373,23 @@ std::vector<std::string> HostStorage::History::irrigationRows(std::optional<Exec
             const auto parsed = std::from_chars(line.data(), end, id);
             if (parsed.ec != std::errc{} || parsed.ptr != end || !id) {
                 throw std::runtime_error("Invalid irrigation execution ID.");
+            }
+            if (latestPerZone) {
+                const auto zoneEnd = line.find(',', comma + 1);
+                if (zoneEnd == std::string::npos) throw std::runtime_error("Invalid irrigation zone.");
+                EntityId zone = 0;
+                const auto endOfZone = line.data() + zoneEnd;
+                const auto zoneParsed = std::from_chars(end + 1, endOfZone, zone);
+                if (zoneParsed.ec != std::errc{} || zoneParsed.ptr != endOfZone || !zone) {
+                    throw std::runtime_error("Invalid irrigation zone.");
+                }
+                auto& latest = zoneLatest[zone];
+                if (id > latest) {
+                    rows.erase(latest);
+                    latest = id;
+                    rows.emplace(id, line);
+                }
+                continue;
             }
             if ((!before || id < *before) && (rows.size() < limit || id > rows.rbegin()->first)) {
                 rows.emplace(id, line);

@@ -11,7 +11,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 file(GLOB_RECURSE business_sources CONFIGURE_DEPENDS
     "../src/core/*.cpp" "../src/application/*.cpp")
 add_executable(PlantHubSimulator
-    main.cpp Api.cpp HttpServer.cpp HostPlatform.cpp
+    main.cpp Api.cpp HttpServer.cpp HostPlatform.cpp JsonInput.cpp
     ${business_sources}
     ../src/platform/storage/SnapshotCodec.cpp
     ../src/platform/storage/HistoryFormat.cpp)

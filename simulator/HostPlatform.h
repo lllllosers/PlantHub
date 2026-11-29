@@ -19,12 +19,16 @@ namespace app = application;
 
 class HostClock final : public app::Clock {
 public:
-    HostClock();
+    explicit HostClock(std::optional<core::UtcSeconds> lastUtc = {});
     core::ClockSample now() const override;
     core::UtcSeconds utcAt(core::MonotonicMs ms) const;
+    int rate() const { return rate_; }
+    void setRate(int rate);
 
 private:
-    const std::chrono::steady_clock::time_point start_;
+    std::chrono::steady_clock::time_point anchor_;
+    core::MonotonicMs anchorMs_ = 0;
+    int rate_ = 1;
     const std::chrono::milliseconds utcAtStart_;
 };
 
@@ -55,6 +59,7 @@ public:
     bool allPumpsVerifiedOff() const override { return !active_; }
     std::optional<app::PumpEvent> pollEvent() override;
     std::optional<core::MonotonicMs> remainingMs() const;
+    std::optional<double> estimatedVolumeMl() const;
 
 private:
     void observe();
@@ -73,6 +78,8 @@ public:
     ~HostStorage();
     HostStorage(const HostStorage&) = delete;
     HostStorage& operator=(const HostStorage&) = delete;
+    std::optional<core::UtcSeconds> lastClockUtc() const;
+    bool saveClockUtc(core::UtcSeconds utc) const;
 
     struct Configuration final : app::ConfigStore {
         explicit Configuration(fs::path path) : path(std::move(path)) {}
@@ -103,7 +110,8 @@ public:
         explicit History(fs::path path) : directory(std::move(path)) {}
         bool writeMonitoring(const app::MonitoringSnapshot& snapshot) override;
         bool writeIrrigation(const core::IrrigationRecord& record) override;
-        std::vector<std::string> irrigationRows(std::optional<core::ExecutionId> before, std::size_t limit) const;
+        std::vector<std::string> irrigationRows(std::optional<core::ExecutionId> before, std::size_t limit,
+                                                bool latestPerZone = false) const;
         const fs::path directory;
 
     private:
@@ -114,6 +122,7 @@ public:
 private:
     // 锁的寿命覆盖后台保存任务。
     HANDLE lock_ = INVALID_HANDLE_VALUE;
+    fs::path clockPath_;
 };
 
 }  // namespace planthub::simulator

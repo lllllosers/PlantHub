@@ -61,6 +61,7 @@ std::optional<Headers> parseHeaders(std::string_view raw) {
 const char* reason(int status) {
     switch (status) {
         case 200: return "OK";
+        case 201: return "Created";
         case 202: return "Accepted";
         case 400: return "Bad Request";
         case 403: return "Forbidden";
@@ -133,7 +134,7 @@ std::optional<Response> dispatch(std::string_view input, const std::string& host
     if (length > maxBody) {
         return failure(413, "body_too_large");
     }
-    if (method == "POST" || method == "PUT") {
+    if (method == "POST" || method == "PUT" || method == "DELETE") {
         const auto type = headers->find("content-type");
         if (type == headers->end() || trim(std::string_view(type->second).substr(0, type->second.find(';'))) !=
                                           "application/json") {

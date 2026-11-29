@@ -8,7 +8,7 @@ namespace planthub::simulator {
 
 class Api {
 public:
-    Api(app::IrrigationScheduler& scheduler, const HostClock& clock, HostSensors& sensors,
+    Api(app::IrrigationScheduler& scheduler, HostClock& clock, HostSensors& sensors,
         const HostPump& pump, const HostStorage& storage, fs::path frontend)
         : scheduler_(scheduler), clock_(clock), sensors_(sensors), pump_(pump), storage_(storage),
           frontend_(std::move(frontend)) {}
@@ -18,7 +18,7 @@ public:
 
 private:
     app::IrrigationScheduler& scheduler_;
-    const HostClock& clock_;
+    HostClock& clock_;
     HostSensors& sensors_;
     const HostPump& pump_;
     const HostStorage& storage_;

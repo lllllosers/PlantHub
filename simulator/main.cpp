@@ -14,6 +14,29 @@ using namespace planthub::simulator;
 using namespace std::chrono_literals;
 std::atomic<bool> interrupted{false};
 
+class PollWait {
+public:
+    PollWait() : timer_(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                              TIMER_MODIFY_STATE | SYNCHRONIZE)) {}
+    ~PollWait() { if (timer_) CloseHandle(timer_); }
+    PollWait(const PollWait&) = delete;
+    PollWait& operator=(const PollWait&) = delete;
+
+    void betweenTicks(int rate) const {
+        const auto interval = std::chrono::milliseconds(20 / rate);
+        LARGE_INTEGER due{};
+        due.QuadPart = -interval.count() * 10'000;
+        if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer_, INFINITE);
+        } else {
+            std::this_thread::sleep_for(interval);
+        }
+    }
+
+private:
+    HANDLE timer_;
+};
+
 BOOL WINAPI onConsole(DWORD event) {
     if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) {
         return FALSE;
@@ -69,13 +92,14 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         HttpServer server(options.port);
         HostStorage storage(options.data, options.initialize);
-        HostClock clock;
+        HostClock clock(storage.lastClockUtc());
         HostSensors sensors(clock);
         HostPump pump(clock);
         app::IrrigationScheduler scheduler({{1, 2}, {1, 2}}, clock, sensors, pump, storage.config,
                                            storage.runtime, storage.history);
         Api api(scheduler, clock, sensors, pump, storage, options.frontend);
         const auto handle = [&](const Request& request) { return api.handle(request); };
+        const PollWait wait;
         SetConsoleCtrlHandler(onConsole, TRUE);
         std::cout << "PlantHub simulation listening at http://127.0.0.1:" << options.port
                   << " (virtual pumps only)" << std::endl;
@@ -83,7 +107,7 @@ int wmain(int argc, wchar_t* argv[]) {
         while (!api.shutdownRequested() && !interrupted.load()) {
             scheduler.tick();
             server.poll(handle);
-            std::this_thread::sleep_for(20ms);
+            wait.betweenTicks(clock.rate());
         }
 
         server.stopAccepting();
@@ -99,6 +123,10 @@ int wmain(int argc, wchar_t* argv[]) {
             engine = irrigation.coreStatus();
             if (server.drained() && pump.allPumpsVerifiedOff() &&
                 (!engine || (engine->phase() == core::Phase::Idle && engine->stateReliable()))) {
+                if (!storage.saveClockUtc(*clock.now().utc)) {
+                    std::cerr << "Cannot save simulation clock.\n";
+                    return 1;
+                }
                 std::cout << "Simulation stopped normally." << std::endl;
                 return 0;
             }

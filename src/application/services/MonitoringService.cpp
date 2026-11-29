@@ -74,6 +74,9 @@ bool MonitoringService::collect(const core::SystemConfig& config, core::Monotoni
                      resetAt_, clock_.now().monotonicMs)) {
         latest_.air = core::SensorReading{air->captured.monotonicMs, air->captured.utc,
             core::calculateAirReading(air->temperatureC, air->humidityPercent, readingStatus(air->status))};
+        if (std::get<core::AirReading>(latest_.air->data).status == core::ReadingStatus::Valid) {
+            lastValidAirUtc_ = air->captured.utc;
+        }
     }
     return true;
 }

@@ -3,6 +3,7 @@
 
 #include "core/calibration/Calculations.h"
 #include "core/validation/ConfigValidation.h"
+#include <utility>
 
 namespace planthub::core {
 
@@ -156,6 +157,10 @@ public:
     Recovery recoveryStatus() const { return recovery_; }
     Phase phase() const { return phase_; }
     bool groupActive() const { return group_.has_value(); }
+    std::optional<std::pair<RequestId, std::size_t>> groupProgress() const {
+        if (!group_) return {};
+        return std::pair{group_->id, group_->member};
+    }
     bool stateReliable() const { return available() && !dirty_ && !inFlight_ && !saveFailed_; }
     std::optional<IrrigationPlan> activePlan() const;
     std::optional<VolumeMl> remaining(EntityId zoneId, VolumeMl dailyLimitMl) const;

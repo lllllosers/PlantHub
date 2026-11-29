@@ -8,6 +8,7 @@ namespace planthub::application {
 class MonitoringService {
 public:
     MonitoringSnapshot latest() const;
+    std::optional<core::UtcSeconds> lastValidAirUtc() const { return lastValidAirUtc_; }
     bool historyWriteFailed() const { return historyFailed_; }
 
 private:
@@ -30,6 +31,7 @@ private:
     std::optional<core::MonotonicMs> resetAt_;
     std::optional<core::MonotonicMs> lastCollection_;
     std::optional<core::MonotonicMs> lastHistory_;
+    std::optional<core::UtcSeconds> lastValidAirUtc_;
     bool historyFailed_ = false;
 };
 
