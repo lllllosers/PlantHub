@@ -5,7 +5,7 @@
 
 namespace planthub::application {
 
-enum class BootStatus { WaitingForPumps, Initializing, Ready, StorageUnavailable, AccountingBindingConflict };
+enum class BootStatus { WaitingForPumps, Initializing, Ready, StorageUnavailable, AccountingBindingConflict, PumpUnavailable };
 
 class IrrigationService {
 public:
@@ -25,6 +25,7 @@ public:
         return boot_ == BootStatus::Ready && confirmed_ ? &*confirmed_ : nullptr;
     }
     bool outputAvailable() const { return pump_.outputAvailable(); }
+    bool idleForMaintenance() const;
     bool automaticPaused() const;
     core::Fault fault() const;
     bool runtimeSaveFailed() const { return saveFailed_; }

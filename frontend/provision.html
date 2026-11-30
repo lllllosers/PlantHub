@@ -11,11 +11,18 @@
   <main class="shell">
     <div class="heading"><h1>连接家庭 Wi-Fi</h1></div>
     <form class="card" id="provision-form">
-      <p class="description">填入串口显示的本次配网码。设备收到配置后会尝试连接家庭网络并关闭临时热点。</p>
-      <label class="section">配网码<input name="code" required autocomplete="off" maxlength="32" spellcheck="false"></label>
-      <label class="section">家庭 Wi-Fi 名称<input name="ssid" required maxlength="32" autocomplete="off"></label>
+      <p class="description">选择附近的 2.4 GHz 网络，填入串口显示的本次配网码。连接成功后临时热点会关闭。</p>
+      <div class="actions">
+        <button type="button" class="secondary" id="scan">重新扫描</button>
+        <button type="button" class="secondary" id="manual">手动输入名称</button>
+      </div>
+      <p class="description" id="scan-status" role="status"></p>
+      <div class="grid" id="networks" aria-label="扫描到的 Wi-Fi"></div>
+      <label class="section">家庭 Wi-Fi 名称<input name="ssid" readonly required maxlength="32" autocomplete="off"></label>
       <label class="section">家庭 Wi-Fi 密码<input name="password" type="password" maxlength="64" autocomplete="new-password"></label>
-      <div class="actions"><button>连接家庭 Wi-Fi</button></div>
+      <button type="button" class="secondary" id="show-password" aria-pressed="false">显示密码</button>
+      <label class="section">配网码<input name="code" required autocomplete="off" maxlength="32" spellcheck="false"></label>
+      <div class="actions"><button type="submit">连接家庭 Wi-Fi</button></div>
       <p class="feedback" id="provision-feedback" role="status" hidden></p>
     </form>
   </main>

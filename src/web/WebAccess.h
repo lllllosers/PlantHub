@@ -16,9 +16,9 @@ constexpr Interface interfaceFor(std::uint32_t local, std::uint32_t station, std
 }
 
 constexpr bool provisioningRoute(std::string_view method, std::string_view path) {
-    if (method == "POST") return path == "/api/v1/network/provision";
+    if (method == "POST") return path == "/api/v1/network/provision" || path == "/api/v1/network/scan";
     return method == "GET" && (path == "/" || path == "/styles.css" || path == "/api.js" ||
-        path == "/provision.js");
+        path == "/provision.js" || path == "/api/v1/network/scan" || path == "/api/v1/network/status");
 }
 
 }  // namespace planthub::web

@@ -23,6 +23,8 @@ constexpr HistoryKind irrigation = HistoryKind::Irrigation;
 constexpr const char* stationNames[]{"setup_required", "waiting", "connecting", "online"};
 constexpr const char* issueNames[]{"none", "connect_rejected", "address_timeout", "link_lost", "lifecycle", "lifecycle_fault"};
 constexpr const char* stationResults[]{"invalid", "unauthorized", "unavailable", "save_failed", "saved_offline", "applied"};
+constexpr std::string_view scanPath = "/api/v1/network/scan";
+constexpr std::string_view networkStatusPath = "/api/v1/network/status";
 
 std::string_view requestHeader(const web::Headers& headers, std::string_view key) {
     const auto found = headers.find(key);
@@ -48,12 +50,10 @@ void clearSecret(std::string& text) {
 }  // namespace
 
 void DeviceWeb::start() {
-    credentials_.load();
     input_.reserve(headerLimit + web::maxBody + 4);
     begin();
 }
 
-#ifdef PLANTHUB_COMMISSION_STORAGE
 const char* DeviceWeb::authorizeProvisioning(std::uint64_t authorization) {
     if (network_.provisioningAuthorization(Esp32Clock::monotonicMs()) != authorization) return nullptr;
     constexpr char hex[] = "0123456789abcdef";
@@ -66,13 +66,6 @@ const char* DeviceWeb::authorizeProvisioning(std::uint64_t authorization) {
     setupAuthorization_ = authorization;
     lastStationResult_.reset();
     return setupCode_.data();
-}
-#endif
-
-bool DeviceWeb::idle() const {
-    const auto* engine = scheduler_.irrigation().coreStatus();
-    return pump_.allPumpsVerifiedOff() && (!engine ||
-        (engine->phase() == core::Phase::Idle && !engine->groupActive()));
 }
 
 web::Interface DeviceWeb::currentInterface() const {
@@ -138,9 +131,6 @@ void DeviceWeb::service() {
             if (request->error) reply(std::move(*request->error));
             else dispatch(*request);
             clearSecret(request->request.body);
-            if (const auto auth = request->headers.find("authorization"); auth != request->headers.end()) {
-                clearSecret(auth->second);
-            }
         }
         clearSecret(input_);
         if (!responseHeader_.length()) {
@@ -215,6 +205,10 @@ void DeviceWeb::dispatch(const web::HttpInput& input) {
     if (sessionInterface_ == web::Interface::Provisioning) {
         if (!setupAuthorization_ || !web::provisioningRoute(request.method, request.target)) {
             reply(web::httpError(403, "provisioning_only"));
+        } else if (request.target == scanPath) {
+            reply(scanNetworks(request.method == "POST"));
+        } else if (request.target == networkStatusPath) {
+            reply(networkStatus());
         } else if (request.method == "POST") {
             reply(queueStation(request, true));
         } else if (!asset(request.target, true, input.headers)) {
@@ -223,35 +217,17 @@ void DeviceWeb::dispatch(const web::HttpInput& input) {
         return;
     }
 
-    if (!credentials_.ready()) {
-        reply(web::httpError(503, "admin_unavailable"));
-        return;
-    }
-    if (!credentials_.matches(requestHeader(input.headers, "authorization"), Esp32Clock::monotonicMs())) {
-        sendHeader("WWW-Authenticate", "Basic realm=\"PlantHub\"");
-        reply(web::httpError(401, "authentication_required"));
-        return;
-    }
     if (request.target == "/api/v1/network/station" && request.method == "PUT") {
         reply(queueStation(request, false));
         return;
     }
-    const auto state = network_.status();
-    const auto address = state.stationIPv4 ? IPAddress(state.stationIPv4->ip.addr).toString() : String();
-    if (request.target == "/api/v1/network/status" && request.method == "GET") {
-        JsonDocument status;
-        status["stationState"] = stationNames[static_cast<unsigned>(state.station)];
-        if (address.length()) status["stationIp"] = address;
-        else status["stationIp"] = nullptr;
-        status["stationIssue"] = issueNames[static_cast<unsigned>(state.issue)];
-        status["stationConfigured"] = network_.stationConfigured();
-        if (lastStationResult_) status["lastSaveResult"] = stationResults[static_cast<unsigned>(*lastStationResult_)];
-        std::string body;
-        serializeJson(status, body);
-        reply({200, std::move(body)});
+    if (request.target == networkStatusPath && request.method == "GET") {
+        reply(networkStatus());
         return;
     }
     if (request.target.compare(0, 8, "/api/v1/") == 0) {
+        const auto state = network_.status();
+        const auto address = state.stationIPv4 ? IPAddress(state.stationIPv4->ip.addr).toString() : String();
         const bool hasUtc = clock_.now().utc.has_value();
         reply(web::handleApi(request, {scheduler_, clock_, scheduler_.capabilities(),
             {pump_.allPumpsVerifiedOff(), {}, {}},
@@ -266,8 +242,44 @@ void DeviceWeb::dispatch(const web::HttpInput& input) {
     }
 }
 
+web::Response DeviceWeb::networkStatus() const {
+    const auto state = network_.status();
+    JsonDocument status;
+    status["stationState"] = stationNames[static_cast<unsigned>(state.station)];
+    if (state.stationIPv4) status["stationIp"] = IPAddress(state.stationIPv4->ip.addr).toString();
+    else status["stationIp"] = nullptr;
+    status["stationIssue"] = issueNames[static_cast<unsigned>(state.issue)];
+    status["stationConfigured"] = network_.stationConfigured();
+    if (lastStationResult_) status["lastSaveResult"] = stationResults[static_cast<unsigned>(*lastStationResult_)];
+    std::string body;
+    serializeJson(status, body);
+    return {200, std::move(body)};
+}
+
+web::Response DeviceWeb::scanNetworks(bool start) {
+    if (start) {
+        if (!network_.requestProvisioningScan(Esp32Clock::monotonicMs())) {
+            return web::httpError(409, "scan_unavailable");
+        }
+        return {202, R"({"state":"scanning"})"};
+    }
+    constexpr const char* names[]{"idle", "scanning", "ready", "failed"};
+    JsonDocument status;
+    status["state"] = names[static_cast<unsigned>(network_.scanStatus())];
+    auto networks = status["networks"].to<JsonArray>();
+    for (const auto& network : network_.scannedNetworks()) {
+        auto item = networks.add<JsonObject>();
+        item["ssid"] = network.ssid;
+        item["rssi"] = network.rssi;
+        item["encrypted"] = network.encrypted;
+    }
+    std::string body;
+    serializeJson(status, body);
+    return {200, std::move(body)};
+}
+
 web::Response DeviceWeb::queueStation(const web::Request& request, bool provisioning) {
-    if (pending_ || !idle()) return web::httpError(409, "action_unavailable");
+    if (pending_ || !scheduler_.irrigation().idleForMaintenance()) return web::httpError(409, "action_unavailable");
     if (request.body.size() > 512) return web::httpError(413, "body_too_large");
     JsonDocument data;
     if (deserializeJson(data, request.body.data(), request.body.size(), DeserializationOption::NestingLimit(2)) ||
@@ -300,7 +312,7 @@ web::Response DeviceWeb::queueStation(const web::Request& request, bool provisio
 }
 
 void DeviceWeb::applyStation() {
-    if (!idle()) {
+    if (!scheduler_.irrigation().idleForMaintenance()) {
         lastStationResult_ = StationConfigResult::Unavailable;
     } else if (pending_->authorization) {
         lastStationResult_ = network_.configureStationFromProvisioning(*pending_->authorization,
@@ -308,7 +320,7 @@ void DeviceWeb::applyStation() {
     } else {
         const auto state = network_.status();
         lastStationResult_ = state.provisioning || !state.stationIPv4 ? StationConfigResult::Unauthorized :
-            network_.configureStationAsAdministrator(pending_->ssid, pending_->password);
+            network_.configureStationFromLan(pending_->ssid, pending_->password);
     }
     clearSecret(pending_->password);
     pending_.reset();

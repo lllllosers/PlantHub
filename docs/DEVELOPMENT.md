@@ -24,22 +24,22 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 优先复用同一工具链及项目库缓存。迁移时在目标目录重建 `penv` 并重新绑定含本机路径的工具。新环境通过固件冷构建及 Native 测试后，隔离旧根目录并复验，再由项目负责人确认清理。保留正式工具链与 `.pio/` 的有效缓存。
 
-设备 Web 依赖 ADR-004 指定的 ArduinoJson 7，项目固定 `7.4.3`。若两个固件目标的 `.pio/libdeps/<环境>/ArduinoJson/src/ArduinoJson.h` 缺失，由负责人在项目根目录手动安装。[ArduinoJson 7 安装说明](https://arduinojson.org/v7/how-to/install-arduinojson/) · [版本记录](https://arduinojson.org/v7/revisions/)
+设备 Web 依赖 ADR-004 指定的 ArduinoJson 7，项目固定 `7.4.3`。若 `.pio/libdeps/planthub_rev_b/ArduinoJson/src/ArduinoJson.h` 缺失，由负责人在项目根目录手动安装。[ArduinoJson 7 安装说明](https://arduinojson.org/v7/how-to/install-arduinojson/) · [版本记录](https://arduinojson.org/v7/revisions/)
 
 ```powershell
 $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
-& $plantHubPio pkg install -e planthub_rev_b -e planthub_rev_b_commission -l 'bblanchon/ArduinoJson@7.4.3' --no-save
+& $plantHubPio pkg install -e planthub_rev_b -l 'bblanchon/ArduinoJson@7.4.3' --no-save
 ```
 
 ## 构建与验证
 
 ```powershell
 $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
-& $plantHubPio run -e planthub_rev_b
+& $plantHubPio run --disable-auto-clean -e planthub_rev_b
 & $plantHubPio test -e native
 ```
 
-- `planthub_rev_b` 链接完整设备入口及 Core、Application、传感器、FreeRTOS 泵控、NVS、LittleFS、时钟、Wi-Fi 与设备 Web。构建工具提供完整入口的 Flash 和静态 RAM 数据，动态内存、栈余量和 PSRAM 使用以实物测量为准。原最小入口数据仅为历史基线。
+- `planthub_rev_b` 是统一设备固件，链接 Core、Application、传感器、FreeRTOS 泵控、NVS、LittleFS、时钟、Wi-Fi、设备 Web 与本地串口维护。构建工具提供 Flash 和静态 RAM 数据，动态内存、栈余量和 PSRAM 使用以实物测量为准。
 - `native` 编译正式 `src/core/`、`src/application/`、可移植存储和网络时钟逻辑，运行 `test/native/` 下的 Unity 测试。`test_application/` 以模拟时钟、设备和存储验证两盆植物闭环及安全门控。`test_storage/` 注入持久化各阶段的结果，验证正式恢复决策。`test_network/` 验证连接退避、UTC 信任、历史确认和离线灌溉门控。真实 Wi-Fi、SNTP、NVS、LittleFS 和 FreeRTOS 的运行行为仍需上板验证。
 - 两个环境都通过编译期断言核验 C++17。固件使用 `-std=gnu++17`，以支持 ESP-IDF 头文件的 `typeof` 和 FreeRTOS 的可变参数宏扩展。Native 使用 `-std=c++17` 验证可移植源码。固件构建须检查 APP 限额、Flash/RAM 和警告，使用框架分区工具核对 [分区文件](../partitions.csv) 及生成的表。主机测试须检查编译器、测试计数及实际编译的源码。
 - 工具链迁移验收先执行 `& $plantHubPio run -e planthub_rev_b -e native -t clean` 清理两项构建产物，再运行上面的构建和测试，核对实际编译命令。保留 `.pio/libdeps/` 中的项目库缓存。
@@ -47,68 +47,37 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 ## 首次存储初始化与 H1 诊断
 
-从长期工作区 E:\gitProject\PlantHub 操作，保持控制板仅 USB 供电，断开泵动力和外接负载。以下构建和上传使用 `--disable-auto-clean` 保留共享构建目录中的现有模拟器产物。Arduino UART0 和 ESP32-S3 原生 USB Serial/JTAG 均以 115200 输出一次启动摘要。日常构建只输出摘要，`planthub_rev_b_commission` 才接受本地串口指令。
+统一固件通过 Arduino UART0 或 ESP32-S3 原生 USB Serial/JTAG（115200，LF）接受维护指令，一条一行，关闭本地回显。获准首次初始化时，仅用 USB 给主控供电，物理断开泵动力及驱动输入。正常升级及重新配网沿用现有数据。
 
-```powershell
-Set-Location 'E:\gitProject\PlantHub'
-git status -sb
-git rev-parse HEAD
-$env:PLATFORMIO_CORE_DIR = 'D:\DevTools\PlatformIO'
-$pio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
-& $pio --version
-& $pio run --disable-auto-clean -e planthub_rev_b_commission
-if ($LASTEXITCODE -ne 0) { throw 'H1 build failed' }
-& $pio run --disable-auto-clean -e planthub_rev_b_commission -t upload --upload-port COM6
-if ($LASTEXITCODE -ne 0) { throw 'H1 upload failed' }
-& $pio device monitor --port COM6 --baud 115200 --eol LF
-```
-
-连接监视器后发送 `STATUS`，按需发送下列指令。每条指令单独按回车，不启用本地回显。通过 Ctrl+] 退出监视器。
-
-| 指令 | 预期与条件 |
+| 指令 | 用途及条件 |
 | --- | --- |
-| `STATUS` | 检查 Flash 物理容量、PSRAM 容量和初始化、配置与账本状态、NVS 授权、LittleFS 状态与可用字节、STA/AP、UTC 信任、I²C 和泵禁用。N16R8 板型预期 Flash 16777216 B、PSRAM 8388608 B。无已保存网络时 STA 未配置且 UTC 未同步。 |
-| `PSRAM TEST` | `OK PSRAM TEST bytes=65536 patterns=2`。专用堆分配失败或校验不一致时保留输出。 |
-| `I2C SCAN`、`SENSORS READ` | 空板预期无设备应答，采集报告缺失或通信异常。接线后检查 ADS1115 0x48、两路原始码与 ±4.096 V 档的估算电压，以及 SHT31 候选 0x44、温湿度和两个 CRC。 |
-| `AP START <password>`、`AP STOP` | 在受控环境输入自行设置的 8～63 个可打印 ASCII 字符组成的 WPA2 密码。固件不回显密码，不保存 STA 凭据。输出 `OK AP STARTED ssid=PlantHub-H1-…` 后用本地客户端加入，发送 `STATUS` 查看 AP IPv4，按需从客户端 ping 该地址。用 `AP STOP` 提前结束，授权窗口上限十分钟。 |
-| `PROVISION NEW STORAGE` | 负责人独立确认设备从未投入使用，泵动力已断开，且状态显示泵输出停用、NVS 未授权。预期 `OK NVS AUTHORIZED; REBOOT TO INITIALIZE`。按 EN 后重新查询，账本授权应从 `initializing` 变为 `initialized`，应用进入 `ready`。拒绝时先查 `STATUS`。已授权时重启续办，已有或异常数据保留。 |
-| `FORMAT NEW LITTLEFS` | 仅在负责人独立确认历史分区从未使用或正在接续本次首次格式化时输入。预期 `OK LITTLEFS READY`，随后 `STATUS` 显示 `fs_auth=complete`、挂载 `ESP_OK` 与可用字节。命令独立于 NVS 首次授权，只处理正式 `spiffs` 历史分区。 |
+| `HELP`、`STATUS` | 查看命令，检查 Flash、PSRAM、泵控是否就绪与空闲、NVS、LittleFS、STA/AP 及 UTC。N16R8 预期 Flash 16777216 B、PSRAM 8388608 B。泵控状态来自固件内部。 |
+| `PSRAM TEST` | 空闲时抽检 64 KiB 两种数据模式，预期 `OK PSRAM TEST bytes=65536 patterns=2`。 |
+| `I2C SCAN`、`SENSORS READ` | 空闲时检查 ADS1115 `0x48`、SHT31 `0x44`、两路 ADC 原始码及估算电压、温湿度及 CRC。 |
+| `AP START <自选 WPA2 密码>`、`AP STOP` | 空闲时开启临时配网热点，密码为 8～63 个可打印 ASCII 字符。开启会暂停自动灌溉，返回热点名称及本次配网码。热点十分钟到期，新配置获址后自动关闭，也可主动关闭。 |
+| `PROVISION NEW STORAGE` | 仅在负责人已确认设备从未投入使用、动力断开、泵控空闲、自动暂停且应用报告 `storage-unavailable` 时使用。预期 `OK NVS AUTHORIZED; REBOOT TO INITIALIZE`，按 EN 后核对授权从 `initializing` 到 `initialized`，应用进入 `ready`。 |
+| `FORMAT NEW LITTLEFS` | 仅在负责人确认历史分区从未使用或正在接续同次初始化时使用，且须泵控空闲、自动暂停。预期 `OK LITTLEFS READY`，随后核查 `fs_auth=complete`、挂载 `ESP_OK` 及可用字节。 |
 
-LittleFS 首次操作必须逐段确认历史分区完全为擦除态，再把 `pending` 授权可靠写入 NVS。挂载失败本身不构成格式化依据。非空但未挂载、授权记录不可读、已有可挂载数据或已完成的分区均受保护。遇到 `fs_auth=pending` 时保留电源和输出记录，确认是同一次授权操作后，可在专用固件重新输入格式化命令。已可挂载时只补记完成，原进程若报告授权读写失败则先按 EN 重启复查。正常固件对待接续或不可确认授权的历史分区保持禁写。完成前使用本版本的专用固件，避免旧版本绕开授权日志。
-
-USB 供电可完成上面的状态、PSRAM、存储、空总线和临时 AP 检查。实际传感器及泵控步骤见[Rev B 实物核验](../hardware/rev-b/README.md#h1-实物核验)。完成后退出串口监视器，恢复正常固件并保留初始化数据。
-
-```powershell
-& $pio run --disable-auto-clean -e planthub_rev_b
-if ($LASTEXITCODE -ne 0) { throw 'Normal build failed' }
-& $pio run --disable-auto-clean -e planthub_rev_b -t upload --upload-port COM6
-if ($LASTEXITCODE -ne 0) { throw 'Normal upload failed' }
-& $pio device monitor --port COM6 --baud 115200 --eol LF
-```
-
-上述上传使用原分区表及应用镜像，NVS 和 LittleFS 数据分区保留。初始化与恢复过程禁止使用 `erase` 或 `uploadfs`。
+LittleFS 首次操作逐段确认历史分区完全为擦除态，再将 `pending` 授权可靠写入 NVS。非空但未挂载、授权记录不可读、已有可挂载数据或已完成的分区均受保护。遇到 `fs_auth=pending`，确认是同一次授权操作后方可续办。已可挂载时只补记完成，若报告授权读写失败，按 EN 重启复查。挂载失败进入诊断，常规启动始终保留历史数据。
 
 ## 首次设备 Web 试用
 
-以下步骤用于已完成 H1 的 Rev B。经负责人授权烧录后，保持仅 USB 供电并断开泵动力。先确认 H1 的存储与实际启动分区。全新板按[首次存储初始化与 H1 诊断](#首次存储初始化与-h1-诊断)准备。已有设备升级保留原分区布局、NVS 和 LittleFS，挂载异常按原恢复流程核查。
-
-1. 核对串口设备和启动日志。下面的 `0x10000` 只适用于确认当前从原 Rev B `app0` 启动的设备。`app0` 与 `app1` 各为 4 MiB，其他启动槽或布局应先核对实际地址和镜像适用性。以下命令只写已核对的应用槽。
+1. 独立审查及负责人授权后，仅用 USB 供电，断开 12 V 动力并拔下 MOS 控制线。核对实际运行槽及分区布局。以下命令只适用于确认从原 Rev B `app0`（`0x10000`）启动的设备。其他槽先核对实际地址，只更新相应应用镜像。保留原分区、NVS、LittleFS 和已存 Wi-Fi。升级禁止全片擦除、`uploadfs` 及首次初始化命令。
 
    ```powershell
    $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
    $plantHubPython = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'
    $plantHubPort = Read-Host '输入已核对的 ESP32 串口'
-   & $plantHubPio run --disable-auto-clean -e planthub_rev_b_commission -e planthub_rev_b
+   & $plantHubPio run --disable-auto-clean -e planthub_rev_b
    if ($LASTEXITCODE -ne 0) { throw 'Rev B build failed' }
-   & $plantHubPython -m esptool --chip esp32s3 --port $plantHubPort write-flash 0x10000 .pio/build/planthub_rev_b_commission/firmware.bin
+   & $plantHubPython -m esptool --chip esp32s3 --port $plantHubPort write-flash 0x10000 .pio/build/planthub_rev_b/firmware.bin
    if ($LASTEXITCODE -ne 0) { throw 'Application update failed' }
-   & $plantHubPio device monitor --port $plantHubPort --baud 115200 --eol LF
    ```
 
-2. 用 `STATUS` 确认应用 `ready`、泵输出禁用。在无回显的 USB 串口发送 `WEB ADMIN <自选的管理员密码>`。密码要求 12～64 个非空格的可打印 ASCII 字符。成功后管理员账户为 `admin`，已有管理员的设备直接沿用原密码。若已有可用 STA 配置，直接用串口报告的设备地址访问。
-3. 需要配网时，发送 `AP START <自选的 WPA2 密码>`，从串口取得临时 AP 名称、地址和一次性配网码。手机或电脑加入此 AP，在浏览器打开该 AP 的 HTTP 地址，输入家庭 Wi-Fi 信息和配网码。页面显示请求受理后继续看串口，确认 STA 获得 IP。获址后的临时 AP 按原规则关闭，也可在现场用 `AP STOP` 提前结束。
-4. 让客户端加入同一受信任的家庭局域网，打开串口报告的 `http://<STA 地址>/`，在浏览器提示中输入 `admin` 和自选密码。核对诊断、传感器、配置、停止后的自动暂停状态和现有历史。新灌溉在真实输出禁用期间明确拒绝。记录实际 AP 关闭、重启重连和历史保留结果。HTTP Basic 用于现场可信局域网，避免访客网络和路由器端口转发。
-5. 退出串口监视器。在同一已核对的应用槽以同样方式更新 `planthub_rev_b/firmware.bin` 并复查。日常固件使用已存网络和管理员凭据，需现场重开配网时再使用诊断构建。应用升级禁止使用全片擦除、存储初始化或 `uploadfs` 代替。
+2. 已联网设备直接用同一家庭局域网客户端打开设备 IP，核对原配置、账本、历史、泵控状态及 NTP。新设备或原 Wi-Fi 不可用时，用串口 `AP START` 开启热点，连接热点并打开其 IP，扫描并选择 2.4 GHz 网络，再填 Wi-Fi 密码和本次配网码。隐藏网络或未扫到时可手动填写 SSID。结果由配网页和串口反馈，新 STA 获址后热点关闭，随后切回家庭网络。已联网且只需换网时，也可从 Web 设置提交 Wi-Fi 配置，或用相同临时 AP 流程。
+3. 首次联调将两个分区的自动模式都设为「关闭」，保持全局自动暂停。设备每次启动都会暂停自动；手动通过后才能按计划恢复。Web 依次配置两路土壤探头及干湿参考、两路泵的流量与时限、分别绑定泵和代表探头的分区，以及各自的植物与探头。填写保守的单次及每日上限。参考值和通道见 [H2 实物联调基线](../hardware/rev-b/README.md#h2-实物联调基线)。
+4. NTP 就绪后逐路发起符合时限和限额的短时手动灌溉，用万用表核对 GPIO4/5 的启停电平及另一通道保持关闭。分别测试自然截止和全局停止，在 Web 核对状态、历史和结算。断电接入候选 MOS 控制线后重复无泵验证，记录控制端静态电压及电流。万用表无法验证的瞬态波形保留为待验项目。
+5. 经负责人另行确认，接入一台水泵和安全水路进行有人值守的短时灌溉，确保可立即切断 12 V，之后再试另一路。验证手动灌溉、停止、历史和额度后，再受控验证定时、智能及手动分组。失去动力断开条件或发现异常导通时停止试验。访问限可信家庭局域网。
 
 ## Windows 模拟器
 

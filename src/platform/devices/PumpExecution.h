@@ -20,8 +20,10 @@ class PumpExecution {
 public:
     explicit PumpExecution(std::size_t channels) : channels_(channels) {}
 
-    void ready(bool off) { ready_ = off; }
-    bool verifiedOff() const { return ready_ && !pending_ && !active_ && !stop_; }
+    void ready(bool off) { initialization_ = off ? Initialization::Ready : Initialization::Failed; }
+    bool initialized() const { return initialization_ == Initialization::Ready; }
+    bool initializationFailed() const { return initialization_ == Initialization::Failed; }
+    bool verifiedOff() const { return initialized() && !pending_ && !active_ && !stop_; }
     bool running() const { return active_.has_value(); }
 
     bool submit(const core::StartPermit& permit, core::ClockSample offered) {
@@ -30,7 +32,7 @@ public:
             return false;
         }
         lastOffered_ = id;
-        if (!ready_ || pending_ || active_ || eventCount_) {
+        if (!initialized() || pending_ || active_ || eventCount_) {
             return false;
         }
         pending_ = Pending{permit, offered};
@@ -65,7 +67,7 @@ public:
 
     template <typename Output>
     void service(Output& outputs) {
-        if (!ready_) {
+        if (!initialized()) {
             return;
         }
         const auto now = outputs.monotonicMs();
@@ -127,13 +129,14 @@ public:
     }
 
 private:
+    enum class Initialization { Pending, Ready, Failed };
     struct Pending { core::StartPermit permit; core::ClockSample offered; };
     struct Active { core::StartPermit permit; core::MonotonicMs started; };
 
     void emit(application::PumpEvent event) { events_[eventCount_++] = event; }
 
     std::size_t channels_;
-    bool ready_ = false;
+    Initialization initialization_ = Initialization::Pending;
     bool stop_ = false;
     bool clockFault_ = false;
     core::ExecutionId lastOffered_ = 0;

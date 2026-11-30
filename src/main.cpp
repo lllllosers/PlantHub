@@ -21,8 +21,8 @@ using namespace planthub;
 platform::Esp32Clock deviceClock;
 
 platform::Esp32PumpController& pumpController() {
-    // Rev B 的有效电平必须实测后另行评审。此版两路始终禁用输出。
-    static DRAM_ATTR platform::Esp32PumpController pump{platform::PumpPolarity::Unconfirmed, deviceClock};
+    // YYNMOS-4 高有效候选，GPIO 带载和默认关断仍须实测。
+    static DRAM_ATTR platform::Esp32PumpController pump{platform::PumpPolarity::ActiveHigh, deviceClock};
     return pump;
 }
 
@@ -62,6 +62,8 @@ void setup() {
     auto& pump = pumpController();
     pump.begin();
     auto& device = services();
+    // 在加载配置和账本前沿用全局停止，旧自动规则须现场主动恢复。
+    device.scheduler.irrigation().stopAll();
     device.console.begin();
     device.bus.begin();
     device.history.mount();

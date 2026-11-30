@@ -29,7 +29,6 @@ void address(Print& out, const char* name, const std::optional<esp_netif_ip_info
     out.printf(" %s=%s", name, info && esp_ip4addr_ntoa(&info->ip, buffer, sizeof(buffer)) ? buffer : "-");
 }
 
-#ifdef PLANTHUB_COMMISSION_STORAGE
 const char* acquisition(Acquisition state) {
     constexpr const char* names[]{"ok", "missing", "communication-error", "invalid"};
     return names[static_cast<unsigned>(state)];
@@ -67,9 +66,8 @@ void testPsram(Print& out) {
 }
 
 constexpr char commands[] =
-    "COMMISSION COMMANDS: STATUS | PSRAM TEST | I2C SCAN | SENSORS READ | WEB ADMIN <password> | AP START <password> | AP STOP | "
+    "COMMANDS: STATUS | PSRAM TEST | I2C SCAN | SENSORS READ | AP START <password> | AP STOP | "
     "PROVISION NEW STORAGE | FORMAT NEW LITTLEFS";
-#endif
 
 }  // namespace
 
@@ -84,13 +82,13 @@ void DeviceConsole::status(Print& out) {
     std::uint32_t flash = 0;
     const auto flashStatus = esp_flash_get_physical_size(nullptr, &flash);
     const bool psram = esp_psram_is_initialized();
-    out.printf("BOOT flash=%lu flash_status=%s psram=%lu psram_init=%s psram_free=%lu pump_output=%s pump_check=%s\n",
+    out.printf("BOOT flash=%lu flash_status=%s psram=%lu psram_init=%s psram_free=%lu pump_output=%s pump_control=%s\n",
                static_cast<unsigned long>(flash), esp_err_to_name(flashStatus),
                static_cast<unsigned long>(psram ? esp_psram_get_size() : 0), psram ? "yes" : "no",
-               static_cast<unsigned long>(ESP.getFreePsram()), pumps_.outputsDisabled() ? "DISABLED" : "POLARITY-CONFIRMED",
-               pumps_.allPumpsVerifiedOff() ? "off" : "not-confirmed");
+               static_cast<unsigned long>(ESP.getFreePsram()), pumps_.outputAvailable() ? "READY" : "UNAVAILABLE",
+               pumps_.allPumpsVerifiedOff() ? "idle" : "not-idle");
 
-    constexpr const char* bootNames[]{"waiting-pumps", "initializing", "ready", "storage-unavailable", "binding-conflict"};
+    constexpr const char* bootNames[]{"waiting-pumps", "initializing", "ready", "storage-unavailable", "binding-conflict", "pump-unavailable"};
     constexpr const char* loadNames[]{"loaded", "first-use", "missing", "corrupt", "incompatible", "read-failed"};
     constexpr const char* authNames[]{"none", "initializing", "initialized", "unavailable"};
     constexpr const char* fsAuthNames[]{"none", "pending", "complete", "unavailable"};
@@ -136,8 +134,8 @@ void DeviceConsole::service() {
         printedStation_ = address;
         if (address) {
             const auto text = IPAddress(address).toString();
-            Serial0.printf("WEB http://%s/ admin=%s\n", text.c_str(), web_.adminReady() ? "ready" : "unavailable");
-            usbConsole().printf("WEB http://%s/ admin=%s\n", text.c_str(), web_.adminReady() ? "ready" : "unavailable");
+            Serial0.printf("WEB http://%s/\n", text.c_str());
+            usbConsole().printf("WEB http://%s/\n", text.c_str());
         }
     }
     const auto result = web_.lastStationResult();
@@ -154,18 +152,11 @@ void DeviceConsole::service() {
         bootReported_ = true;
         status(Serial0);
         status(usbConsole());
-#ifdef PLANTHUB_COMMISSION_STORAGE
-        Serial0.println(commands);
-        usbConsole().println(commands);
-#endif
     }
-#ifdef PLANTHUB_COMMISSION_STORAGE
     read(Serial0, uartLine_);
     read(usbConsole(), usbLine_);
-#endif
 }
 
-#ifdef PLANTHUB_COMMISSION_STORAGE
 void DeviceConsole::read(Stream& port, CommissionLine& parser) {
     for (unsigned count = 0; count < 32 && port.available(); ++count) {
         const auto byte = port.read();
@@ -217,11 +208,20 @@ void DeviceConsole::sample(Print& out) {
 void DeviceConsole::command(Stream& out, std::string_view line) {
     if (line == "HELP") { out.println(commands); return; }
     if (line == "STATUS") { status(out); return; }
+    if (line == "AP STOP") {
+        out.println(network_.stopProvisioning(Esp32Clock::monotonicMs()) ? "OK AP STOPPED" : "ERR AP STOP FAILED");
+        return;
+    }
+    auto& irrigation = app_.irrigation();
+    if (!irrigation.idleForMaintenance()) {
+        out.println("ERR PUMP CONTROL NOT IDLE");
+        return;
+    }
     if (line == "PSRAM TEST") { testPsram(out); return; }
     if (line == "I2C SCAN") { scan(out); return; }
     if (line == "SENSORS READ") { sample(out); return; }
     if (line == "PROVISION NEW STORAGE") {
-        if (pumps_.outputsDisabled() && pumps_.allPumpsVerifiedOff() && app_.irrigation().bootStatus() == BootStatus::StorageUnavailable &&
+        if (irrigation.automaticPaused() && irrigation.bootStatus() == BootStatus::StorageUnavailable &&
             provisionNewStorage()) {
             out.println("OK NVS AUTHORIZED; REBOOT TO INITIALIZE");
         } else {
@@ -230,8 +230,8 @@ void DeviceConsole::command(Stream& out, std::string_view line) {
         return;
     }
     if (line == "FORMAT NEW LITTLEFS") {
-        if (!pumps_.outputsDisabled() || !pumps_.allPumpsVerifiedOff()) {
-            out.println("ERR LITTLEFS PUMP OFF NOT CONFIRMED");
+        if (!irrigation.automaticPaused()) {
+            out.println("ERR LITTLEFS REQUIRES AUTOMATIC PAUSE");
             return;
         }
         constexpr const char* results[]{"OK LITTLEFS READY", "ERR LITTLEFS PROTECTED", "ERR LITTLEFS NOT BLANK",
@@ -240,31 +240,16 @@ void DeviceConsole::command(Stream& out, std::string_view line) {
         out.println(results[static_cast<unsigned>(history_.initializeNewFileSystem())]);
         return;
     }
-    if (line == "AP STOP") {
-        out.println(network_.stopProvisioning(Esp32Clock::monotonicMs()) ? "OK AP STOPPED" : "ERR AP STOP FAILED");
-        return;
-    }
-    constexpr std::string_view webAdmin = "WEB ADMIN ";
-    if (line.substr(0, webAdmin.size()) == webAdmin) {
-        if (pumps_.outputsDisabled() && pumps_.allPumpsVerifiedOff() &&
-            app_.irrigation().bootStatus() == BootStatus::Ready && web_.enrollAdmin(line.substr(webAdmin.size()))) {
-            out.println("OK WEB ADMIN READY");
-        } else {
-            out.println("ERR WEB ADMIN REJECTED; CHECK STORAGE, PUMP AND PASSWORD");
-        }
-        return;
-    }
     constexpr std::string_view apStart = "AP START ";
     if (line.substr(0, apStart.size()) == apStart) {
         char ssid[24];
         std::snprintf(ssid, sizeof(ssid), "PlantHub-H1-%06lX", static_cast<unsigned long>(ESP.getEfuseMac() >> 24));
         const auto secret = line.substr(apStart.size());
         if (network_.startProvisioning(++authorization_, ssid, secret, Esp32Clock::monotonicMs())) {
+            irrigation.stopAll();
             out.printf("OK AP STARTED ssid=%s; EXPIRES IN 10 MINUTES\n", ssid);
-            if (web_.adminReady()) {
-                if (const auto* code = web_.authorizeProvisioning(authorization_)) {
-                    out.printf("WEB PROVISION CODE %s\n", code);
-                }
+            if (const auto* code = web_.authorizeProvisioning(authorization_)) {
+                out.printf("WEB PROVISION CODE %s\n", code);
             }
         } else {
             out.println("ERR AP START REJECTED; CHECK STATUS OR STOP EXISTING AP");
@@ -273,6 +258,5 @@ void DeviceConsole::command(Stream& out, std::string_view line) {
     }
     out.println("ERR UNKNOWN COMMAND");
 }
-#endif
 
 }  // namespace planthub::platform

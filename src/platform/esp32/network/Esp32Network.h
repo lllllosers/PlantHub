@@ -9,6 +9,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/portmacro.h>
 
+#include <string>
+#include <vector>
+
 namespace planthub::platform {
 
 struct NetworkStatus {
@@ -19,6 +22,14 @@ struct NetworkStatus {
     std::optional<esp_netif_ip_info_t> stationIPv4;
     std::optional<esp_netif_ip_info_t> provisioningIPv4;
     bool provisioningCloseFailed;
+};
+
+enum class ProvisioningScan { Idle, Scanning, Ready, Failed };
+
+struct ScannedNetwork {
+    std::string ssid;
+    int rssi;
+    bool encrypted;
 };
 
 // 本启动周期唯一 Wi-Fi 驱动所有者。由普通网络服务上下文顺序调用。
@@ -40,8 +51,11 @@ public:
     // 可信调用方先认证提交及来源，再从服务端授权上下文取编号。客户端输入本身不能授权。
     StationConfigResult configureStationFromProvisioning(std::uint64_t authorization, std::string_view ssid,
                                                          std::string_view secret);
-    // 仅供已认证且有配置权限的局域网管理员调用，不依赖临时 AP 窗口。
-    StationConfigResult configureStationAsAdministrator(std::string_view ssid, std::string_view secret);
+    // 仅供已校验 STA 接口和同源写入的局域网页面调用。
+    StationConfigResult configureStationFromLan(std::string_view ssid, std::string_view secret);
+    bool requestProvisioningScan(core::MonotonicMs now);
+    ProvisioningScan scanStatus() const { return scanStatus_; }
+    const std::vector<ScannedNetwork>& scannedNetworks() const { return scannedNetworks_; }
     // 调用方只为新授权分配严格递增的编号。同一授权重试必须复用原编号。
     bool startProvisioning(std::uint64_t authorization, std::string_view ssid, std::string_view secret,
                            core::MonotonicMs now);
@@ -60,6 +74,8 @@ private:
     StationConfigResult configureStation(std::optional<std::uint64_t> authorization, std::string_view ssid,
                                         std::string_view secret);
     void provisioningClosed();
+    bool serviceProvisioningScan(core::MonotonicMs now);
+    void cancelProvisioningScan(ProvisioningScan status);
     StationLink linkSnapshot() const;
     std::optional<esp_netif_ip_info_t> stationIPv4() const;
     std::optional<core::MonotonicMs> stationAddressAt() const;
@@ -88,6 +104,11 @@ private:
     ProvisioningWindow window_;
     std::optional<core::MonotonicMs> closeAttempt_;
     bool closeFailed_ = false;
+    ProvisioningScan scanStatus_ = ProvisioningScan::Idle;
+    core::MonotonicMs scanDeadline_ = 0;
+    bool scanRunning_ = false;
+    std::optional<wifi_event_sta_scan_done_t> scanDone_;  // 由 linkLock_ 保护。
+    std::vector<ScannedNetwork> scannedNetworks_;
 };
 
 }  // namespace planthub::platform

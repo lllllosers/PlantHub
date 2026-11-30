@@ -1,6 +1,5 @@
 #pragma once
 
-#include "WebCredentials.h"
 #include "platform/esp32/devices/Esp32PumpController.h"
 #include "platform/esp32/network/Esp32Clock.h"
 #include "platform/esp32/network/Esp32Network.h"
@@ -19,11 +18,7 @@ public:
 
     void start();
     void service();
-    bool adminReady() const { return credentials_.ready(); }
-#ifdef PLANTHUB_COMMISSION_STORAGE
-    bool enrollAdmin(std::string_view password) { return credentials_.enroll(password); }
     const char* authorizeProvisioning(std::uint64_t authorization);
-#endif
     std::optional<StationConfigResult> lastStationResult() const { return lastStationResult_; }
 
 private:
@@ -39,9 +34,10 @@ private:
     void reply(web::Response response);
     void prepare(int code, const char* type, std::size_t size);
     bool asset(std::string_view path, bool provisioning, const web::Headers& headers);
+    web::Response networkStatus() const;
+    web::Response scanNetworks(bool start);
     web::Response queueStation(const web::Request& request, bool provisioning);
     void applyStation();
-    bool idle() const;
     std::optional<web::HistoryPage> readHistory(std::optional<core::ExecutionId> before, std::size_t limit,
                                                 bool latestPerZone) const;
 
@@ -50,7 +46,6 @@ private:
     Esp32Network& network_;
     const Esp32PumpController& pump_;
     const LittleFsHistory& history_;
-    WebCredentials credentials_;
     std::string input_;
     String responseHeader_;
     std::string responseBody_;

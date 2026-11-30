@@ -155,7 +155,7 @@ public:
         return ProvisioningClose::Failed;
     }
 
-    // 空标识仅由已认证的独立管理员入口传入。
+    // 空标识仅由已完成接口分流和同源检查的 STA 入口传入。
     template <typename Apply>
     StationConfigResult submitStation(std::optional<std::uint64_t> authorization, core::MonotonicMs now,
                                       Apply apply) {

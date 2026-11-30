@@ -90,7 +90,7 @@ constexpr std::string_view faults[] = {
 };
 constexpr std::string_view modes[] = {"off", "scheduled", "smart"};
 constexpr std::string_view boots[] = {
-    "waiting_for_pumps", "initializing", "ready", "storage_unavailable", "accounting_binding_conflict"
+    "waiting_for_pumps", "initializing", "ready", "storage_unavailable", "accounting_binding_conflict", "pump_unavailable"
 };
 constexpr std::string_view loads[] = {"loaded", "first_use", "missing", "corrupt", "incompatible", "read_failed"};
 constexpr std::string_view rejections[] = {

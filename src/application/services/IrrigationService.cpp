@@ -67,6 +67,9 @@ void IrrigationService::load(core::ClockSample now) {
 
     boot_ = BootStatus::StorageUnavailable;
     if (engine_) {
+        if (stoppedDuringBoot_) {
+            engine_->stopAll();
+        }
         const auto* config = configuration_.current();
         if (initializingSnapshot_ && (config || configuration_.loadStatus() == LoadStatus::FirstUse)) {
             boot_ = BootStatus::Initializing;
@@ -77,9 +80,6 @@ void IrrigationService::load(core::ClockSample now) {
                 // 恢复中的结算也须可靠保存，才开放正常灌溉。
                 boot_ = engine_->stateReliable() ? BootStatus::Ready : BootStatus::Initializing;
             }
-        }
-        if (stoppedDuringBoot_) {
-            engine_->stopAll();
         }
     }
 }
@@ -103,8 +103,12 @@ void IrrigationService::refresh(core::ClockSample now) {
         pump_.priorityStop({0, core::StopReason::Interrupted});
         startupStopSent_ = true;
     }
-    if (boot_ == BootStatus::WaitingForPumps && pump_.allPumpsVerifiedOff()) {
-        load(now);
+    if (boot_ == BootStatus::WaitingForPumps) {
+        if (pump_.initializationFailed()) {
+            boot_ = BootStatus::PumpUnavailable;
+        } else if (pump_.allPumpsVerifiedOff()) {
+            load(now);
+        }
     }
 
     eventsDrained_ = false;
@@ -153,6 +157,10 @@ void IrrigationService::stopAll() {
 
 bool IrrigationService::automaticPaused() const {
     return stoppedDuringBoot_ || resumePending_ || (engine_ && engine_->state().autoPaused);
+}
+
+bool IrrigationService::idleForMaintenance() const {
+    return pump_.allPumpsVerifiedOff() && (!engine_ || (engine_->phase() == core::Phase::Idle && !engine_->groupActive()));
 }
 
 core::Fault IrrigationService::fault() const {

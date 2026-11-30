@@ -6,11 +6,12 @@ const page = $('#page');
 const titles = { home: '阳台概览', plants: '植物管理', irrigation: '灌溉管理', history: '历史记录', settings: '系统设置' };
 const phaseNames = {
   idle: '空闲', preparing: '保存灌溉预留', awaiting_start: '等待启动',
-  running: '灌溉运行中', stopping: '等待停泵确认', settling: '正在可靠结算',
+  running: '灌溉运行中', stopping: '等待泵控停止反馈', settling: '正在可靠结算',
 };
 const resultNames = { completed: '已完成', stopped: '已停止', failed: '执行失败', unknown: '用水结果未知' };
 const bootNames = {
-  ready: '服务就绪', waiting_for_pumps: '等待停泵确认', initializing: '正在初始化',
+  ready: '服务就绪', waiting_for_pumps: '等待泵控就绪', initializing: '正在初始化',
+  pump_unavailable: '泵控初始化失败',
   storage_unavailable: '存储不可用', accounting_binding_conflict: '分区与额度账本冲突',
 };
 const faultNames = {
@@ -22,7 +23,7 @@ const readingNames = {
   uncalibrated: '未标定', out_of_range: '超出标定范围', stale: '已过期',
 };
 const errors = {
-  connection_lost: '无法连接模拟服务', invalid_response: '服务响应无法读取', busy: '设备正在执行或结算，当前请求未受理',
+  connection_lost: '无法连接设备或模拟服务', invalid_response: '服务响应无法读取', busy: '设备正在执行或结算，当前请求未受理',
   single_limit: '目标水量超过该分区的单次限额', daily_limit: '目标水量超过该分区的当日剩余额度',
   duration: '目标水量换算出的时长超出水泵运行范围', invalid_request: '请求参数无效',
   fault_locked: '设备处于故障锁定状态', critical_state: '关键运行状态尚未就绪',
@@ -52,9 +53,8 @@ const errors = {
   too_short: '目标水量对应的时长短于水泵的最短有效时长', too_long: '目标水量对应的时长超过允许上限',
   invalid_moisture_threshold: '低湿度阈值须在 0 到 100% 之间', invalid_consecutive_count: '连续采样次数须为正整数',
   invalid_cooldown: '冷却时间须为正数', not_found: '该项目已被删除或当前不可用',
-  output_disabled: '真实泵输出尚未启用，当前不能执行灌溉',
+  output_disabled: '泵输出不可用，当前不能执行灌溉',
   invalid_credentials: '请检查 Wi-Fi 名称及密码',
-  authentication_required: '请重新打开设备地址，使用管理员密码登录',
 };
 const sources = { manual: '手动', scheduled: '定时', smart: '智能' };
 const stopReasons = { planned: '计划结束', manual: '人工停止', maximum_duration: '达到最长时限',
@@ -154,7 +154,7 @@ function updateStatusViews() {
     const locked = irrigation.fault !== 'none' ? ' · 故障锁定' : '';
     $('#summary').innerHTML = `
       <div class="summary-group"><span class="muted">设备状态</span><strong>${device}${locked}</strong>
-      ${irrigation.outputAvailable === false ? '<p class="description">泵输出禁用</p>' : ''}</div>
+      ${irrigation.outputAvailable === false ? '<p class="description">泵输出不可用</p>' : ''}</div>
       <div class="summary-group"><span class="muted">自动灌溉</span><strong>${autoText()}</strong></div>
       <div class="summary-group"><span class="muted">今日已用额度</span><strong>${display(status.todayUsedMl, ' mL')}</strong></div>
       ${irrigation.automaticPaused ? '<a class="button secondary" href="#irrigation">查看与恢复自动灌溉</a>' : ''}
@@ -172,7 +172,7 @@ async function pollStatus() {
     if (stopPending && irrigation.automaticPaused && irrigation.pumpsVerifiedOff &&
         irrigation.phase === 'idle' && irrigation.stateReliable) {
       stopPending = false;
-      stopMessage('灌溉已停止，自动灌溉已暂停。');
+      stopMessage(status.mode === 'device' ? '泵控已报告停止，自动灌溉已暂停。' : '灌溉已停止，自动灌溉已暂停。');
     } else if (stopPending && irrigation.runtimeSaveFailed) {
       stopMessage('停止指令已提交，结算保存失败，服务将继续尝试保存。', 'error');
     } else if (stopPending && status.bootStatus !== 'ready') {
@@ -315,7 +315,7 @@ function irrigationPage(selected, data) {
     <div class="actions"><button class="secondary" id="resume" hidden>恢复自动灌溉</button>
     <button class="secondary" id="unlock" hidden>解除故障锁定</button></div>
     <p class="feedback" id="execution-feedback" role="status" hidden></p>
-    <p class="description" id="outputs-disabled" hidden>当前设备的真实泵输出禁用。可以保存配置和标定参数。</p></section>
+    <p class="description" id="outputs-disabled" hidden>泵输出当前不可用，请查看设备状态。</p></section>
     <nav class="subnav" aria-label="灌溉功能">${links}</nav>
     <p id="operation-feedback" class="feedback page-notice" role="status" hidden></p>
     <section class="section" id="irrigation-tab"></section>`;

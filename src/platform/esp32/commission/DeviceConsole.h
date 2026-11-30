@@ -25,7 +25,6 @@ public:
 
 private:
     void status(Print& out);
-#ifdef PLANTHUB_COMMISSION_STORAGE
     void command(Stream& out, std::string_view line);
     void read(Stream& port, CommissionLine& parser);
     void scan(Print& out);
@@ -33,7 +32,6 @@ private:
     CommissionLine uartLine_;
     CommissionLine usbLine_;
     std::uint64_t authorization_ = 0;
-#endif
     application::IrrigationScheduler& app_;
     WireSensorBus& bus_;
     application::SensorSource& sensors_;

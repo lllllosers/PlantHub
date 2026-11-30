@@ -9,6 +9,7 @@
 #include <lwip/tcpip.h>
 
 #include <cstring>
+#include <utility>
 
 namespace planthub::platform {
 namespace {
@@ -16,6 +17,9 @@ namespace {
 static_assert(LWIP_NETIF_EXT_STATUS_CALLBACK && LWIP_TCPIP_CORE_LOCKING,
               "STA lifecycle requires lwIP IPv4 notifications and core locking");
 constexpr core::MonotonicMs closeRetry = 2'000;
+constexpr core::MonotonicMs scanRequestTimeout = 30'000;
+constexpr core::MonotonicMs scanTimeout = 10'000;
+constexpr std::uint16_t scanRecordLimit = 24;
 netif_ext_callback_t stationCallback;
 Esp32Network* stationOwner = nullptr;  // 由 lwIP 核心锁保护。
 ESP_EVENT_DEFINE_BASE(PLANTHUB_WIFI_DRAIN);
@@ -309,7 +313,7 @@ StationConfigResult Esp32Network::configureStationFromProvisioning(std::uint64_t
     return configureStation(authorization, ssid, secret);
 }
 
-StationConfigResult Esp32Network::configureStationAsAdministrator(std::string_view ssid, std::string_view secret) {
+StationConfigResult Esp32Network::configureStationFromLan(std::string_view ssid, std::string_view secret) {
     return configureStation(std::nullopt, ssid, secret);
 }
 
@@ -320,6 +324,7 @@ StationConfigResult Esp32Network::configureStation(std::optional<std::uint64_t> 
     }
     const auto now = Esp32Clock::monotonicMs();
     return window_.submitStation(authorization, now, [&] {
+        if (authorization) cancelProvisioningScan(ProvisioningScan::Idle);
         if (!initialized_ || recovery_.active() || (authorization && !running_) || !stopRadio()) {
             return StationConfigResult::Unavailable;
         }
@@ -350,6 +355,85 @@ StationConfigResult Esp32Network::configureStation(std::optional<std::uint64_t> 
         }
         return started ? StationConfigResult::Applied : StationConfigResult::SavedOffline;
     });
+}
+
+bool Esp32Network::requestProvisioningScan(core::MonotonicMs now) {
+    if (!provisioningAuthorization(now)) return false;
+    if (scanStatus_ == ProvisioningScan::Scanning) return true;
+    if (scanRunning_) return false;  // 等上一轮取消后的完成事件，避免误取旧结果。
+    scannedNetworks_.clear();
+    scanStatus_ = ProvisioningScan::Scanning;
+    scanDeadline_ = now + scanRequestTimeout;
+    return true;
+}
+
+void Esp32Network::cancelProvisioningScan(ProvisioningScan status) {
+    if (scanStatus_ == ProvisioningScan::Scanning && scanRunning_) esp_wifi_scan_stop();
+    scannedNetworks_.clear();
+    scanStatus_ = status;
+}
+
+bool Esp32Network::serviceProvisioningScan(core::MonotonicMs now) {
+    if (scanStatus_ == ProvisioningScan::Idle && !scanRunning_) return false;
+    const bool authorized = provisioningAuthorization(now).has_value();
+    if (!authorized && scanStatus_ != ProvisioningScan::Idle) cancelProvisioningScan(ProvisioningScan::Idle);
+
+    portENTER_CRITICAL(&linkLock_);
+    const auto done = std::exchange(scanDone_, std::nullopt);
+    const bool waiting = link_.waiting();
+    const bool stationReady = link_.ready();
+    portEXIT_CRITICAL(&linkLock_);
+    if (done) {
+        scanRunning_ = false;
+        if (scanStatus_ != ProvisioningScan::Scanning || done->status != 0 || now >= scanDeadline_) {
+            esp_wifi_clear_ap_list();
+            if (scanStatus_ == ProvisioningScan::Scanning) scanStatus_ = ProvisioningScan::Failed;
+            return false;
+        }
+        scanStatus_ = ProvisioningScan::Ready;
+        if (!done->number) {
+            esp_wifi_clear_ap_list();
+            return false;
+        }
+        std::vector<wifi_ap_record_t> records(std::min<std::uint16_t>(done->number, scanRecordLimit));
+        auto count = static_cast<std::uint16_t>(records.size());
+        if (esp_wifi_scan_get_ap_records(&count, records.data()) != ESP_OK) {
+            esp_wifi_clear_ap_list();
+            scanStatus_ = ProvisioningScan::Failed;
+            return false;
+        }
+        // SDK 按 RSSI 降序返回，保留同名网络中最强且可用的一项。
+        for (std::uint16_t index = 0; index < count; ++index) {
+            const auto& record = records[index];
+            const auto auth = record.authmode;
+            if (auth != WIFI_AUTH_OPEN && auth != WIFI_AUTH_WPA2_PSK && auth != WIFI_AUTH_WPA_WPA2_PSK &&
+                auth != WIFI_AUTH_WPA3_PSK && auth != WIFI_AUTH_WPA2_WPA3_PSK) continue;
+            const auto* name = reinterpret_cast<const char*>(record.ssid);
+            std::string_view ssid{name, strnlen(name, sizeof(record.ssid))};
+            if (!validStationCredentials(ssid, {}) || std::any_of(scannedNetworks_.begin(), scannedNetworks_.end(),
+                [&](const auto& entry) { return entry.ssid == ssid; })) continue;
+            scannedNetworks_.push_back({std::string(ssid), record.rssi, auth != WIFI_AUTH_OPEN});
+        }
+        return false;
+    }
+    if (scanStatus_ != ProvisioningScan::Scanning) return false;
+    if (now >= scanDeadline_) {
+        cancelProvisioningScan(ProvisioningScan::Failed);
+        return false;
+    }
+    if (scanRunning_) return true;
+    if (stationStopRequired_ || waiting || retry_.state() == StationState::Connecting) return false;
+    if (!stationEnabled_) {
+        if (!setStationEnabled(true, now)) scanStatus_ = ProvisioningScan::Failed;
+        return true;
+    }
+    if (stationReady && esp_wifi_scan_start(nullptr, false) == ESP_OK) {
+        scanRunning_ = true;
+        scanDeadline_ = std::min(scanDeadline_, now + scanTimeout);
+        return true;
+    }
+    scanStatus_ = ProvisioningScan::Failed;
+    return false;
 }
 
 bool Esp32Network::startProvisioning(std::uint64_t authorization, std::string_view ssid, std::string_view secret,
@@ -389,6 +473,7 @@ bool Esp32Network::stopProvisioning(core::MonotonicMs now) {
         return true;
     }
     window_.requestClose();
+    cancelProvisioningScan(ProvisioningScan::Idle);
     if (recovery_.active() && !recovery_.faulted()) {
         // 正在进行的受控停止负责关闭 AP，避免在同一轮重复下发停机命令。
         if (!driverOwned_) {
@@ -473,6 +558,7 @@ void Esp32Network::service(core::MonotonicMs now) {
         (!closeAttempt_ || now < *closeAttempt_ || now - *closeAttempt_ >= closeRetry)) {
         stopProvisioning(now);
     }
+    if (serviceProvisioningScan(now)) return;
     if (recovery_.active()) {
         serviceRecovery(now);
         return;
@@ -535,6 +621,8 @@ void Esp32Network::receiveEvent(void* context, esp_event_base_t base, std::int32
     portENTER_CRITICAL(&network.linkLock_);
     if (base == PLANTHUB_WIFI_DRAIN && data) {
         network.passedFence_ = *static_cast<const std::uint64_t*>(data);
+    } else if (base == WIFI_EVENT && event == WIFI_EVENT_SCAN_DONE && data) {
+        network.scanDone_ = *static_cast<const wifi_event_sta_scan_done_t*>(data);
     } else if (base == WIFI_EVENT && event == WIFI_EVENT_STA_STOP) {
         network.link_.stopped();
     } else if (event == WIFI_EVENT_STA_START) {

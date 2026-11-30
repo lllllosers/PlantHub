@@ -94,6 +94,67 @@ void test_device_web_rejects_delivery_but_allows_preparation_and_priority_stop()
     TEST_ASSERT_TRUE(device.runtime.stored.snapshot->critical.autoPaused);
 }
 
+void test_device_web_refuses_pump_requests_until_initialized_and_reports_failure() {
+    Rig device;
+    device.pump.verified = false;
+    device.pump.outputEnabled = false;
+    device.irrigation().stopAll();
+    const web::ApiContext context{device.app, device.clock, device.app.capabilities(),
+        {false, {}, {}}, {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}};
+    const web::Request start{"POST", "/api/v1/irrigation/requests",
+        R"({"requestId":"123","zoneId":1,"targetVolumeMl":10})"};
+    TEST_ASSERT_EQUAL(503, web::handleApi(start, context).status);
+    expect(BootStatus::WaitingForPumps, device.irrigation());
+    TEST_ASSERT_FALSE(device.irrigation().idleForMaintenance());
+    TEST_ASSERT_EQUAL(0, device.runtime.reads);
+
+    device.pump.failedInitialization = true;
+    device.tick();
+    expect(BootStatus::PumpUnavailable, device.irrigation());
+    const auto status = web::handleApi({"GET", "/api/v1/status", ""}, context);
+    TEST_ASSERT_EQUAL(200, status.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, status.body.find("\"bootStatus\":\"pump_unavailable\""));
+    TEST_ASSERT_EQUAL(503, web::handleApi(start, context).status);
+    TEST_ASSERT_EQUAL(0, device.runtime.reads);
+    TEST_ASSERT_TRUE(device.pump.permits.empty());
+}
+
+void test_device_boot_pause_blocks_saved_automatic_rules_but_allows_web_manual_delivery() {
+    Rig device;
+    auto config = twoPlants();
+    config.zones[0].rule.mode = AutoMode::Scheduled;
+    config.zones[0].rule.schedule = {{301, 10}};
+    device.configure(config);
+    TEST_ASSERT_FALSE(device.runtime.stored.snapshot->critical.autoPaused);
+
+    IrrigationScheduler reboot(channels(), device.clock, device.sensors, device.pump, device.configs,
+                               device.runtime, device.history);
+    reboot.irrigation().stopAll();  // 统一设备入口在首次 tick 前执行。
+    reboot.tick();
+    expect(BootStatus::Initializing, reboot.irrigation());
+    for (int second = 0; second < 65; ++second) {
+        device.clock.ms += 1'000;
+        reboot.tick();
+    }
+    expect(BootStatus::Ready, reboot.irrigation());
+    TEST_ASSERT_TRUE(device.runtime.stored.snapshot->critical.autoPaused);
+    TEST_ASSERT_TRUE(device.pump.permits.empty());
+    TEST_ASSERT_TRUE(reboot.irrigation().idleForMaintenance());
+
+    const web::ApiContext context{reboot, device.clock, reboot.capabilities(),
+        {true, {}, {}}, {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}};
+    TEST_ASSERT_EQUAL(200, web::handleApi({"GET", "/api/v1/zones", ""}, context).status);
+    TEST_ASSERT_EQUAL(422, web::handleApi({"POST", "/api/v1/irrigation/requests",
+        R"({"requestId":"123","zoneId":1,"targetVolumeMl":51})"}, context).status);
+    TEST_ASSERT_EQUAL(202, web::handleApi({"POST", "/api/v1/irrigation/requests",
+        R"({"requestId":"124","zoneId":1,"targetVolumeMl":10})"}, context).status);
+    TEST_ASSERT_FALSE(reboot.irrigation().idleForMaintenance());
+    reboot.tick();
+    reboot.tick();
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT16(1, device.pump.permits[0].plan.channel);
+}
+
 void test_device_web_separates_ap_from_station_and_requires_same_origin_writes() {
     using web::Interface;
     constexpr std::uint32_t sta = 11, ap = 42;
@@ -106,6 +167,11 @@ void test_device_web_separates_ap_from_station_and_requires_same_origin_writes()
     TEST_ASSERT_FALSE(web::provisioningRoute("GET", "/api/v1/settings"));
     TEST_ASSERT_TRUE(web::provisioningRoute("POST", "/api/v1/network/provision"));
     TEST_ASSERT_FALSE(web::provisioningRoute("GET", "/api/v1/network/provision"));
+    TEST_ASSERT_TRUE(web::provisioningRoute("POST", "/api/v1/network/scan"));
+    TEST_ASSERT_TRUE(web::provisioningRoute("GET", "/api/v1/network/scan"));
+    TEST_ASSERT_TRUE(web::provisioningRoute("GET", "/api/v1/network/status"));
+    TEST_ASSERT_FALSE(web::provisioningRoute("PUT", "/api/v1/network/scan"));
+    TEST_ASSERT_FALSE(web::provisioningRoute("PUT", "/api/v1/network/station"));
 
     const auto request = web::parseHttp("POST /api/v1/irrigation/stop HTTP/1.1\r\nHost: 192.0.2.1\r\n"
         "Origin: http://192.0.2.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", 2048);
@@ -770,6 +836,8 @@ int main() {
     UNITY_BEGIN();
     RUN_TEST(test_two_plants_from_reliable_configuration_to_monitored_manual_delivery);
     RUN_TEST(test_device_web_rejects_delivery_but_allows_preparation_and_priority_stop);
+    RUN_TEST(test_device_web_refuses_pump_requests_until_initialized_and_reports_failure);
+    RUN_TEST(test_device_boot_pause_blocks_saved_automatic_rules_but_allows_web_manual_delivery);
     RUN_TEST(test_device_web_separates_ap_from_station_and_requires_same_origin_writes);
     RUN_TEST(test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone);
     RUN_TEST(test_smart_rejects_cached_and_failed_samples_and_restarts_after_config_change);

@@ -114,6 +114,7 @@ struct TestRuntimeStore : RuntimeStateStore {
 struct TestPump : PumpController {
     explicit TestPump(const TestRuntimeStore& store) : runtime(store) {}
     bool outputAvailable() const override { return outputEnabled; }
+    bool initializationFailed() const override { return failedInitialization; }
 
     void start(const StartPermit& permit) override {
         TEST_ASSERT_TRUE(allPumpsVerifiedOff());
@@ -173,6 +174,7 @@ struct TestPump : PumpController {
 
     const TestRuntimeStore& runtime;
     bool outputEnabled = true;
+    bool failedInitialization = false;
     bool verified = true;
     std::vector<StartPermit> permits;
     std::vector<StopRequest> stops;

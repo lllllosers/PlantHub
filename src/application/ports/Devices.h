@@ -48,12 +48,14 @@ class PumpController {
 public:
     virtual ~PumpController() = default;
     virtual bool outputAvailable() const { return true; }
+    virtual bool initializationFailed() const { return false; }
     // 命令与事件查询均须立即返回，实际动作由设备侧执行。
     // 许可只能消费一次。启动未发生时也须提供可靠的关泵证据。
     virtual void start(const core::StartPermit& permit) = 0;
     // 始终可达，独立于启动队列。ID 为零时全局停止并撤销所有尚未执行的许可。
     // 指定 ID 时也须撤销该许可，直到确认关闭前仍可报告真实的迟到启动。
     virtual void priorityStop(core::StopRequest request) = 0;
+    // 设备执行层确认无活动输出或待处理停止，不要求水流或电流反馈。
     virtual bool allPumpsVerifiedOff() const = 0;
     // 按设备发生顺序提供事件。可靠关泵确认封闭该执行的启动路径。
     virtual std::optional<PumpEvent> pollEvent() = 0;
