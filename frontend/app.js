@@ -102,10 +102,12 @@ function restoreRequests() {
   try {
     const saved = JSON.parse(sessionStorage.getItem('planthub-requests') ?? '[]');
     return new Map(saved.filter(([, item]) => item?.body?.requestId &&
-      (!item.finished || item.stage === 'ended' || item.unknown || (item.tone === 'warn' && !item.result)))
+      (!item.finished || item.stage || item.unknown || (item.tone === 'warn' && !item.result)))
       .map(([zone, item]) => [zone, {
         body: item.body, sentAt: item.sentAt, stage: item.stage, result: item.result,
-        finished: item.finished, acknowledged: item.acknowledged,
+        // 重新加载时再次核实尚未由用户核对的缺失记录。
+        finished: !!(item.finished && (item.stage === 'ended' || item.acknowledged)),
+        acknowledged: item.acknowledged,
         unknown: item.unknown ?? (!item.stage || item.result === 'unknown'),
         retry: !item.finished && item.retry && withinWallRetryWindow(item),
       }]));
@@ -603,7 +605,7 @@ function wireIrrigation(form, selected) {
   });
   $('.acknowledge', form).addEventListener('click', () => {
     const item = tracked.get(key);
-    if (!item?.unknown || !item.finished) return;
+    if (!stateLive || !item?.unknown || !item.finished) return;
     item.acknowledged = true;
     rememberRequests();
     renderRequest(key);
@@ -700,12 +702,17 @@ function renderRequest(zone) {
   const pending = blockNewRequest(item) || form.dataset.issuing === 'true';
   form.querySelectorAll('[name="dose"], .quick-dose').forEach(input => { input.disabled = pending; });
   $('button[type="submit"]', form).disabled = !stateLive || pending || form.dataset.previewReady !== 'true';
-  $('.retry', form).hidden = !stateLive || !item?.retry || !mayRetry(item);
+  $('.retry', form).hidden = !stateLive || !item?.retry || item.sending || !mayRetry(item);
   $('.acknowledge', form).hidden = !item?.unknown || !item.finished || item.acknowledged;
+  $('.acknowledge', form).disabled = !stateLive;
   let message = '';
   let tone = 'neutral';
   if (item?.sending) message = '正在提交本次操作…';
-  else if (item?.unknown && !item.acknowledged) { message = unknownRequest; tone = 'warn'; }
+  else if (item?.unknown && !item.acknowledged) {
+    message = item.stage === 'accepted' || item.stage === 'in_progress'
+      ? '设备已受理原操作，暂无法确认最终结果。请先核对历史和设备状态。' : unknownRequest;
+    tone = 'warn';
+  }
   else if (item?.unknown) message = '上次操作结果未确认，已由你核对。';
   else if (item?.stage === 'ended') {
     message = '上次灌溉结果 · ' + (resultNames[item.result] ?? '结果未知');
@@ -724,28 +731,39 @@ function blockNewRequest(item) {
 }
 
 function applyReceipt(item, receipt) {
+  if (receipt?.requestId !== item.body.requestId ||
+      !['accepted', 'in_progress', 'ended'].includes(receipt.stage) ||
+      (receipt.stage === 'ended' && !Object.hasOwn(resultNames, receipt.result))) return false;
+  if (item.stage === 'ended' || (item.stage === 'in_progress' && receipt.stage === 'accepted')) return true;
   item.stage = receipt.stage;
   item.result = receipt.result;
   item.retry = false;
   item.finished = receipt.stage === 'ended';
   item.unknown = item.finished && receipt.result === 'unknown';
   item.rejection = null;
+  return true;
 }
 
 async function sendRequest(zone, item, retryOnly = false) {
-  item.retry = false;
   item.sending = true;
   rememberRequests();
   renderRequest(zone);
   try {
-    applyReceipt(item, await api('/irrigation/requests', retryOnly ? 'PUT' : 'POST', item.body));
+    const receipt = await api('/irrigation/requests', retryOnly ? 'PUT' : 'POST', item.body);
+    if (!applyReceipt(item, receipt) && !item.finished) {
+      item.unknown = true;
+      item.retry = true;
+    }
   } catch (error) {
-    item.retry = !error.status;
-    item.finished = !item.retry;
-    item.unknown = item.retry || error.message === 'request_expired';
-    if (!item.unknown) {
+    if (!retryOnly && !item.stage && error.requestRejected) {
+      item.retry = false;
+      item.finished = true;
+      item.unknown = false;
       item.rejection = error.message;
       item.feedbackUntil = Date.now() + 10000;
+    } else if (!item.finished) {
+      item.unknown = true;
+      item.retry = true;
     }
   } finally {
     item.sending = false;
@@ -765,16 +783,13 @@ async function observeRequests() {
     item.lastChecked = Date.now();
     try {
       const receipt = await api('/irrigation/requests?requestId=' + encodeURIComponent(item.body.requestId));
-      if (tracked.get(zone) === item && !item.sending) applyReceipt(item, receipt);
+      if (tracked.get(zone) === item && !item.sending && !applyReceipt(item, receipt)) item.unknown = true;
     } catch (error) {
       if (tracked.get(zone) !== item || item.sending) return;
-      if (!mayRetry(item) && error.status === 404) {
-        item.finished = true;
-        item.retry = false;
-        item.unknown = true;
-      } else if (error.status === 404) {
-        item.retry = true;
-        item.unknown = true;
+      item.unknown = true;
+      if (error.status === 404 && error.message === 'request_not_found') {
+        item.finished = Date.now() - item.sentAt >= retryWindowMs;
+        item.retry = !item.finished;
       }
     } finally {
       item.checking = false;

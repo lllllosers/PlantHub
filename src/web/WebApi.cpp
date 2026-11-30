@@ -104,7 +104,10 @@ constexpr std::string_view changes[] = {
     "awaiting_pause"
 };
 
-Response error(int status, std::string_view code) {
+Response error(int status, std::string_view code, bool requestRejected = false) {
+    if (requestRejected) {
+        return {status, object({{"error", object({{"code", quote(code)}, {"requestRejected", "true"}})}})};
+    }
     return {status, object({{"error", object({{"code", quote(code)}})}})};
 }
 
@@ -501,7 +504,13 @@ std::string receipt(RequestId id, RequestStage stage, IrrigationResult result, c
                    {"result", stage == RequestStage::Ended ? quote(name(result, results)) : "null"}});
 }
 
-Response irrigationError(const Decision& decision);
+Response irrigationError(const Decision& decision, bool requestRejected = false);
+
+std::optional<Response> receiptLookupError(const app::IrrigationService& irrigation) {
+    if (irrigation.runtimeSaveFailed()) return error(503, "save_failed");
+    if (!irrigation.confirmedState() || !irrigation.coreStatus()->stateReliable()) return error(503, "critical_state");
+    return std::nullopt;
+}
 
 Response requestManual(const ApiContext& context, const Fields& fields, const CriticalState* persisted, bool retryOnly) {
     const auto id = integer<RequestId>(fields, "requestId", true);
@@ -510,10 +519,17 @@ Response requestManual(const ApiContext& context, const Fields& fields, const Cr
     const auto* engine = irrigation.coreStatus();
     const bool known = engine && std::any_of(engine->state().manualReceipts.begin(), engine->state().manualReceipts.end(),
                                             [id](const auto& item) { return item.requestId == *id; });
-    if (!known && (retryOnly || !context.requestTickets ||
-                   !context.requestTickets->consume(*id, context.clock.now().monotonicMs))) {
-        return error(409, "request_expired");
+    if (!known) {
+        if (retryOnly) {
+            // 清理或恢复未可靠完成时，内存中找不到记录还不足以确认过期。
+            if (auto unavailable = receiptLookupError(irrigation)) return *unavailable;
+            return error(409, "request_expired");
+        }
+        if (!context.requestTickets || !context.requestTickets->consume(*id, context.clock.now().monotonicMs)) {
+            return error(409, "request_expired");
+        }
     }
+    const bool firstSubmission = !known && !retryOnly;
     Decision decision;
     if (const auto groupId = integer<EntityId>(fields, "groupId")) {
         std::vector<VolumeMl> doses;
@@ -524,7 +540,7 @@ Response requestManual(const ApiContext& context, const Fields& fields, const Cr
     } else {
         const auto zone = integer<EntityId>(fields, "zoneId");
         const auto volume = integer<VolumeMl>(fields, "targetVolumeMl");
-        if (!zone || !*zone || !volume || !*volume) return error(422, "invalid_request");
+        if (!zone || !*zone || !volume || !*volume) return error(422, "invalid_request", firstSubmission);
         decision = irrigation.requestManual(*id, {*zone, *volume});
     }
     if (decision) {
@@ -534,22 +550,22 @@ Response requestManual(const ApiContext& context, const Fields& fields, const Cr
         return {200, receipt(*id, *decision.previousStage,
                              decision.previousResult.value_or(IrrigationResult::Unknown), persisted)};
     }
-    return irrigationError(decision);
+    return irrigationError(decision, firstSubmission && decision.error != Rejection::RequestConflict);
 }
 
-Response irrigationError(const Decision& decision) {
+Response irrigationError(const Decision& decision, bool requestRejected) {
     switch (decision.error) {
         case Rejection::Busy:
         case Rejection::RequestConflict:
         case Rejection::FaultLocked:
-            return error(409, name(decision.error, rejections));
+            return error(409, name(decision.error, rejections), requestRejected);
         case Rejection::CriticalState:
         case Rejection::SaveFailed:
         case Rejection::OutputDisabled:
         case Rejection::InvalidTime:
-            return error(503, name(decision.error, rejections));
+            return error(503, name(decision.error, rejections), requestRejected);
         default:
-            return error(422, irrigationCode(decision));
+            return error(422, irrigationCode(decision), requestRejected);
     }
 }
 
@@ -840,7 +856,7 @@ Response handleApi(const Request& request, const ApiContext& context) try {
         if (path == "/irrigation/requests" && query.substr(0, 10) == "requestId=") {
             const auto id = parseNumber<RequestId>(query.substr(10));
             if (!id || !*id) return error(422, "invalid_request");
-            if (engine) {
+            if (persisted) {
                 const auto& receipts = engine->state().manualReceipts;
                 const auto found = std::find_if(receipts.begin(), receipts.end(),
                     [&](const auto& item) { return item.requestId == *id; });
@@ -848,6 +864,7 @@ Response handleApi(const Request& request, const ApiContext& context) try {
                     return {200, receipt(*id, found->stage, found->result, persisted)};
                 }
             }
+            if (auto unavailable = receiptLookupError(irrigation)) return *unavailable;
             return error(404, "request_not_found");
         }
         if (path == "/diagnostics" && query.empty()) {

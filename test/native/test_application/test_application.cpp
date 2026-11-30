@@ -748,7 +748,20 @@ void test_device_ticket_expiry_and_replay_after_durable_purge() {
     TEST_ASSERT_NOT_EQUAL(std::string::npos, noDose.body.find("\"quickDosesMl\":[]"));
     device.advance(299'999, 4);
     TEST_ASSERT_EQUAL(200, call("PUT", path, first).status);
+    device.runtime.automatic = false;
     device.advance(2, 4);
+    constexpr auto query = "/api/v1/irrigation/requests?requestId=91";
+    TEST_ASSERT_EQUAL(503, call("GET", query).status);
+    TEST_ASSERT_EQUAL(503, call("PUT", path, first).status);
+    device.runtime.complete(false);
+    device.tick();
+    const auto failed = call("PUT", path, first);
+    TEST_ASSERT_EQUAL(503, failed.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, failed.body.find("save_failed"));
+    TEST_ASSERT_EQUAL(std::string::npos, failed.body.find("requestRejected"));
+    device.runtime.automatic = true;
+    device.advance(1'000, 4);
+    TEST_ASSERT_EQUAL(404, call("GET", query).status);
     TEST_ASSERT_EQUAL(409, call("PUT", path, first).status);
     TEST_ASSERT_EQUAL(409, call("POST", path, first).status);
     TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
@@ -758,6 +771,66 @@ void test_device_ticket_expiry_and_replay_after_durable_purge() {
     TEST_ASSERT_TRUE(tickets.issue(device.clock.ms) == 92);
     device.advance(15'000);
     TEST_ASSERT_FALSE(tickets.consume(92, device.clock.ms));
+}
+
+void test_request_lookup_waits_for_reliable_boot_recovery() {
+    Rig device;
+    device.configure();
+    constexpr auto path = "/api/v1/irrigation/requests";
+    constexpr auto query = "/api/v1/irrigation/requests?requestId=102";
+    constexpr auto original = R"({"requestId":"102","zoneId":1,"targetVolumeMl":10})";
+    web::RequestTickets tickets{[next = RequestId{100}]() mutable { return ++next; }};
+    const web::ApiContext initial{device.app, device.clock, device.app.capabilities(), {true},
+        {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}, &tickets};
+    TEST_ASSERT_TRUE(tickets.issue(device.clock.ms) == 101);
+    const auto rejected = web::handleApi({"POST", path, R"({"requestId":"101","zoneId":1,"targetVolumeMl":51})"}, initial);
+    TEST_ASSERT_EQUAL(422, rejected.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, rejected.body.find("single_limit"));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, rejected.body.find("\"requestRejected\":true"));
+    TEST_ASSERT_TRUE(device.engine().state().manualReceipts.empty());
+    TEST_ASSERT_TRUE(tickets.issue(device.clock.ms) == 102);
+    TEST_ASSERT_EQUAL(202, web::handleApi({"POST", path, original}, initial).status);
+    device.tick(2);
+    TEST_ASSERT_TRUE(device.runtime.stored.snapshot->critical.pending.has_value());
+
+    TestClock clock;
+    TestSensors sensors(clock);
+    TestPump off(device.runtime);
+    off.verified = false;
+    IrrigationScheduler reboot(channels(), clock, sensors, off, device.configs, device.runtime, device.history);
+    const web::ApiContext recovered{reboot, clock, reboot.capabilities(), {false},
+        {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}, nullptr};
+    const auto assertUnavailable = [&](const char* code) {
+        for (const auto& request : {web::Request{"GET", query, ""}, web::Request{"PUT", path, original}}) {
+            const auto response = web::handleApi(request, recovered);
+            TEST_ASSERT_EQUAL(503, response.status);
+            TEST_ASSERT_NOT_EQUAL(std::string::npos, response.body.find(code));
+            TEST_ASSERT_EQUAL(std::string::npos, response.body.find("requestRejected"));
+        }
+    };
+    assertUnavailable("critical_state");
+    off.verified = true;
+    device.runtime.automatic = false;
+    reboot.tick();
+    expect(BootStatus::Initializing, reboot.irrigation());
+    assertUnavailable("critical_state");
+    device.runtime.complete(false);
+    reboot.tick();
+    assertUnavailable("save_failed");
+
+    device.runtime.automatic = true;
+    clock.ms += 1'000;
+    for (int tick = 0; tick < 6; ++tick) reboot.tick();
+    expect(BootStatus::Ready, reboot.irrigation());
+    const auto result = web::handleApi({"GET", query, ""}, recovered);
+    TEST_ASSERT_EQUAL(200, result.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, result.body.find("\"stage\":\"ended\""));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, result.body.find("\"result\":\"unknown\""));
+    const auto retry = web::handleApi({"PUT", path, original}, recovered);
+    TEST_ASSERT_EQUAL(200, retry.status);
+    TEST_ASSERT_EQUAL_STRING(result.body.c_str(), retry.body.c_str());
+    TEST_ASSERT_TRUE(off.permits.empty());
+    TEST_ASSERT_EQUAL_UINT64(1, reboot.irrigation().coreStatus()->state().lastExecutionId);
 }
 
 void test_reboot_uses_confirmed_end_utc_without_aging_recovered_incomplete_request() {
@@ -1036,6 +1109,7 @@ int main() {
     RUN_TEST(test_receipt_capacity_age_starts_at_reliable_end_and_purge_must_persist);
     RUN_TEST(test_reboot_preserves_receipts_when_saved_time_is_ahead);
     RUN_TEST(test_device_ticket_expiry_and_replay_after_durable_purge);
+    RUN_TEST(test_request_lookup_waits_for_reliable_boot_recovery);
     RUN_TEST(test_reboot_uses_confirmed_end_utc_without_aging_recovered_incomplete_request);
     RUN_TEST(test_full_receipt_capacity_allows_sixty_four_reliably_settled_runs);
     RUN_TEST(test_restore_defaults_requires_idle_durable_pause_and_keeps_other_saved_data);

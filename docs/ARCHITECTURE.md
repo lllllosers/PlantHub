@@ -138,8 +138,10 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 | POST `/sensors/calibration`、`/pumps/calibration` | 探头用 `dryRaw`、`wetRaw`、`rawAdcCounts` 预览换算。水泵用 `collectedVolumeMl`、`durationMs` 计算流量。计算无副作用，配置仍通过实体接口保存。 |
 | POST `/irrigation/preview` | 单区参数为 `zoneId`、`targetVolumeMl`。分组参数为 `groupId`、按成员顺序的 `orderedDosesMl`。预览检查当前状态、额度、时限和分组总时长，返回总剂量和时长。分区提供通过同样检查的 `quickDosesMl`。 |
 | POST `/irrigation/tickets` | 以 `{}` 申请一次性请求 ID，状态 201。每次启动最多保留 16 个尚未使用的编号，有效期为 15 秒，使用、过期或单调时间异常后失效。 |
-| POST、PUT `/irrigation/requests` | 首次执行使用 POST 和新签发的 `requestId`，走完整灌溉规则。用 PUT 重试原操作，后端只处理已有记录。新受理为 202，相同内容返回 200，参数冲突和记录已过期分别返回 409 与机器可读原因。 |
-| GET `/irrigation/requests?requestId=…` | 查询同一凭据，`stage` 为 `accepted`、`in_progress` 或 `ended`。可靠结算后才返回最终 `result`。找不到凭据时返回 404。 |
+| POST、PUT `/irrigation/requests` | 首次执行使用 POST 和新签发的 `requestId`。设备确认首次提交在受理前被拒绝时，错误带 `requestRejected: true`。PUT 仅用原编号和剂量核对已有记录。新受理为 202，相同内容返回 200，冲突和可靠账本中已无记录分别返回 409 与机器可读原因。 |
+| GET `/irrigation/requests?requestId=…` | 查询同一凭据，`stage` 为 `accepted`、`in_progress` 或 `ended`。可靠结算后才返回最终 `result`。账本可靠且查无记录时返回 404 `request_not_found`。设备恢复中或缺失结果尚无法可靠确认时，查询及相应重试返回 503。 |
+
+原请求结果未确认时，浏览器保留原 ID、剂量和已有执行事实。重试报错及暂时无法读取凭据时继续限制新操作。只有可靠终态，或重试窗口结束后从可信查询确认查无记录，才能结束等待。最终结果仍未知时，由用户核对设备和历史后解除限制。页面刷新及重连继续查询，普通提示按原规则清理。
 | GET `/irrigation/status` | 当前 `phase`、执行编号、活动计划、分区、水泵、通道、来源及活动分组。已确认启动后的运行时长、计划剩余时长、计划进度及估算用水量在证据有效时提供，其他阶段使用可空字段。 |
 | GET `/zones?view=summary`、`/zones?view=automation` | 两种列表均省略快捷剂量计算。自动视图额外提供 `autoRuntime`，含可信等待原因、候选状态、连续低湿次数、冷却剩余毫秒、当天下一计划的分钟数、固定时区和允许时段。手动及分组页沿用默认分区列表获取各成员的合法快捷剂量。 |
 | POST `/irrigation/stop`、`/irrigation/resume`、`/irrigation/unlock` | 请求优先停止并暂停自动、恢复自动、或解除故障锁定。请求体为 `{}`。202 后读取执行状态确认结果。 |
