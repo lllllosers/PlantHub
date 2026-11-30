@@ -23,8 +23,3 @@ export async function api(path, method = 'GET', body) {
   }
   return json;
 }
-
-export function requestId() {
-  const id = crypto.getRandomValues(new BigUint64Array(1))[0];
-  return (id || 1n).toString();
-}

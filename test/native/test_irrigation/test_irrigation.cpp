@@ -289,6 +289,8 @@ void test_measured_stop_uses_absolute_deadline_after_start_delay() {
         Irrigation engine(channels, Recovery::FirstInitialization, issuedAt);
         clock(engine, config, issuedAt, day);
         expect(Rejection::None, engine.accept(config, manual(1, 31, 170)));
+        TEST_ASSERT_TRUE(engine.phase() == Phase::Preparing);
+        TEST_ASSERT_FALSE(engine.executionTiming(issuedAt).elapsedMs.has_value());
         save(engine);
         const auto permit = engine.issueStart(config);
         TEST_ASSERT_TRUE(permit.has_value());
@@ -296,8 +298,19 @@ void test_measured_stop_uses_absolute_deadline_after_start_delay() {
         TEST_ASSERT_EQUAL_UINT64(issuedAt + 5'985, permit->plannedStopMs);
         TEST_ASSERT_EQUAL_UINT64(issuedAt + 6'000, permit->hardStopMs);
         const auto id = permit->plan.executionId;
+        TEST_ASSERT_TRUE(engine.phase() == Phase::AwaitingStart);
+        TEST_ASSERT_FALSE(engine.executionTiming(issuedAt).remainingMs.has_value());
         if (item.startConfirmed) {
             TEST_ASSERT_TRUE(engine.confirmStarted(id, issuedAt + item.startDelay));
+            if (item.startDelay == 1) {
+                const auto view = engine.executionTiming(issuedAt + 2);
+                TEST_ASSERT_TRUE(view.elapsedMs == 1);
+                TEST_ASSERT_TRUE(view.remainingMs == 5'983);
+                TEST_ASSERT_TRUE(view.plannedProgressMs == 2);
+                TEST_ASSERT_TRUE(engine.executionTiming(permit->plannedStopMs).remainingMs == 0);
+                TEST_ASSERT_TRUE(engine.phase() == Phase::Running);
+                TEST_ASSERT_FALSE(engine.executionTiming(permit->hardStopMs + 1).remainingMs.has_value());
+            }
         }
         if (item.plannedRequested) {
             clock(engine, config, permit->plannedStopMs, day + 5);
@@ -305,11 +318,18 @@ void test_measured_stop_uses_absolute_deadline_after_start_delay() {
         }
         if (item.manualRequested) {
             engine.stopAll();
+            TEST_ASSERT_TRUE(engine.phase() == Phase::Stopping);
+            TEST_ASSERT_FALSE(engine.executionTiming(issuedAt + item.stopOffset).remainingMs.has_value());
         }
         const auto elapsed = static_cast<DurationMs>(item.stopOffset - item.startDelay);
         TEST_ASSERT_TRUE(engine.confirmStopped({id, issuedAt + item.stopOffset, StopEvidence::Measured, elapsed}));
+        TEST_ASSERT_TRUE(engine.phase() == Phase::Settling);
+        TEST_ASSERT_TRUE(engine.displayPlan()->executionId == id);
+        TEST_ASSERT_TRUE(engine.executionTiming(issuedAt + item.stopOffset + 10).elapsedMs == elapsed);
+        TEST_ASSERT_FALSE(engine.executionTiming(issuedAt + item.stopOffset).remainingMs.has_value());
         TEST_ASSERT_FALSE(engine.takeRecord().has_value());
         const auto saved = save(engine);
+        TEST_ASSERT_FALSE(engine.displayPlan().has_value());
         const auto record = engine.takeRecord();
         TEST_ASSERT_TRUE(record.has_value());
         TEST_ASSERT_EQUAL_INT(static_cast<int>(item.result), static_cast<int>(record->result));
@@ -418,11 +438,22 @@ void test_smart_uses_latest_valid_contiguous_sample_only_once() {
     config.zones[1].rule.mode = AutoMode::Smart;
     Irrigation engine(channels, Recovery::FirstInitialization, 0);
     clock(engine, config, 0, day);
+    save(engine);
+    const auto view = [&](MonotonicMs at, float moisture = 20, ReadingStatus status = ReadingStatus::Valid) {
+        const SensorReading sample{at, {}, SoilReading{11, 20, moisture, status}};
+        return engine.automaticView(config, config.zones[1], {at, day + static_cast<UtcSeconds>(at / 1000)}, &sample);
+    };
     soil(engine, config, 1'000, 1'000);
+    TEST_ASSERT_TRUE(view(1'000).state == AutomaticState::Counting);
+    TEST_ASSERT_TRUE(view(1'000).lowReadings == 1);
     soil(engine, config, 1'000, 1'000);
+    TEST_ASSERT_TRUE(view(1'000).lowReadings == 1);
     soil(engine, config, 2'000, 2'000);
+    TEST_ASSERT_TRUE(view(2'000).lowReadings == 2);
     expect(Rejection::StaleTrigger, engine.acceptAutomatic(config));
     soil(engine, config, 3'000, 3'000);
+    TEST_ASSERT_TRUE(view(3'000).state == AutomaticState::Queued);
+    TEST_ASSERT_TRUE(view(3'000).candidate && view(3'000).lowReadings == 3);
     expect(Rejection::None, engine.acceptAutomatic(config));
     TEST_ASSERT_TRUE(engine.activePlan()->request.source == IrrigationSource::Smart);
     save(engine);
@@ -431,6 +462,35 @@ void test_smart_uses_latest_valid_contiguous_sample_only_once() {
     save(engine);
     TEST_ASSERT_TRUE(engine.takeRecord()->actualDurationMs == 0);
     expect(Rejection::StaleTrigger, engine.acceptAutomatic(config));
+    soil(engine, config, 4'000, 4'000, 30);
+    TEST_ASSERT_TRUE(view(4'000, 30).state == AutomaticState::Wet);
+    soil(engine, config, 5'000, 5'000, 20, ReadingStatus::Invalid);
+    TEST_ASSERT_TRUE(view(5'000, 20, ReadingStatus::Invalid).state == AutomaticState::WaitingSample);
+    engine.stopAll();
+    TEST_ASSERT_TRUE(view(5'000).state == AutomaticState::Paused);
+}
+
+void test_readonly_schedule_view_respects_device_time_window_and_date_protection() {
+    auto config = configuration();
+    auto& zone = config.zones[1];
+    zone.rule.mode = AutoMode::Scheduled;
+    zone.rule.schedule = {{54, 30}, {56, 30}, {58, 90}, {61, 30}};
+    config.autoIrrigationWindow = {true, 50, 60};
+    Irrigation engine(channels, Recovery::FirstInitialization, 0);
+    const auto view = [&](ClockSample now) { return engine.automaticView(config, zone, now, nullptr); };
+    TEST_ASSERT_TRUE(view({0, {}}).state == AutomaticState::TimeUnknown);
+    clock(engine, config, 0, day + 49 * 60);
+    save(engine);
+    TEST_ASSERT_TRUE(view({0, day + 49 * 60}).state == AutomaticState::OutsideWindow);
+    clock(engine, config, 360'000, day + 55 * 60);
+    TEST_ASSERT_TRUE(view({360'000, day + 55 * 60}).nextMinuteOfDay == 56);
+    TEST_ASSERT_FALSE(view({360'000, day + 56 * 60}).nextMinuteOfDay.has_value());
+    config.utcOffsetMinutes = 1;
+    clock(engine, config, 361'000, day + 55 * 60 + 1);
+    save(engine);
+    TEST_ASSERT_TRUE(view({361'000, day + 55 * 60 + 1}).state == AutomaticState::DateProtected);
+    engine.stopAll();
+    TEST_ASSERT_TRUE(view({361'000, day + 55 * 60 + 1}).state == AutomaticState::Paused);
 }
 
 void test_bad_sample_values_and_gaps_reset_smart_streak() {
@@ -845,7 +905,15 @@ void test_group_prechecks_all_and_reserves_members_in_explicit_order() {
     TEST_ASSERT_TRUE(engine.remaining(31, 200) == 200);
     expect(Rejection::Busy, engine.advanceGroup(config));
     expect(Rejection::Busy, engine.accept(config, manual(2)));
-    complete(engine, start(engine, config));
+    const auto first = start(engine, config);
+    TEST_ASSERT_TRUE(engine.groupProgress()->second == 0);
+    TEST_ASSERT_TRUE(engine.confirmStopped(
+        {first.plan.executionId, first.plannedStopMs, StopEvidence::Measured, first.plan.plannedMs}));
+    TEST_ASSERT_TRUE(engine.displayPlan()->executionId == first.plan.executionId);
+    TEST_ASSERT_TRUE(engine.groupProgress()->second == 0);
+    save(engine);
+    TEST_ASSERT_TRUE(engine.takeRecord()->result == IrrigationResult::Completed);
+    TEST_ASSERT_TRUE(engine.groupProgress()->second == 1);
     clock(engine, config, 10, day);
     expect(Rejection::None, engine.advanceGroup(config));
     TEST_ASSERT_EQUAL_UINT32(31, engine.activePlan()->request.dose.zoneId);
@@ -1009,10 +1077,11 @@ void test_manual_retention_requires_explicit_expiration() {
         engine.stopAll();
         save(engine);
     }
-    expect(Rejection::Capacity, engine.accept(config, manual(9)));
+    const auto nextId = CriticalState::maxManualReceipts + 1;
+    expect(Rejection::Capacity, engine.accept(config, manual(nextId)));
     expect(Rejection::Duplicate, engine.accept(config, manual(1)));
     TEST_ASSERT_TRUE(engine.forgetManualRequest(1));
-    expect(Rejection::None, engine.accept(config, manual(9)));
+    expect(Rejection::None, engine.accept(config, manual(nextId)));
 }
 
 }  // namespace
@@ -1033,6 +1102,7 @@ int main() {
     RUN_TEST(test_settlement_saturates_conversion_and_addition);
     RUN_TEST(test_contradictory_stop_evidence_cannot_release_reservation_or_hide_excess);
     RUN_TEST(test_smart_uses_latest_valid_contiguous_sample_only_once);
+    RUN_TEST(test_readonly_schedule_view_respects_device_time_window_and_date_protection);
     RUN_TEST(test_bad_sample_values_and_gaps_reset_smart_streak);
     RUN_TEST(test_smart_continuity_tolerates_bounded_jitter_and_detects_a_missed_cycle);
     RUN_TEST(test_schedules_open_at_start_and_consume_outside_slots_without_backfill);

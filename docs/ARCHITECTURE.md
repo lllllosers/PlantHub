@@ -54,7 +54,11 @@ M2-A 通过 ESP-IDF NVS 保存配置与关键状态，以 LittleFS 保存监测�
 
 正式编码见 [SnapshotCodec](../src/platform/storage/SnapshotCodec.cpp)。配置和关键状态分别使用标识 `PHCF`、`PHRT`，存储格式版本均为 1。12 字节头依次是 4 字节标识、16 位版本、16 位保留字段和 32 位负载长度。尾部为 32 位 CRC-32/ISO-HDLC，覆盖头部和负载。整数使用定宽小端，带符号整数用二进制补码，浮点用 IEEE 754 binary32。布尔和 optional 存在标志各占 1 字节，枚举用该版本顺序对应的 1 字节值。名称带 8 位字节长度，集合带 16 位元素数。执行 ID、请求 ID、额度日和 UTC 秒保留 64 位。自动触发保留额度日和触发分钟，单调样本时间只在原启动周期使用。R08 分区和通道冷却事实各自保存，Core 在重启后分别重算等待时限。
 
-配置整条记录上限 4096 字节，名称上限 255 字节。单区定时时刻受一天 1440 个唯一分钟限制，配置集合和分组成员受总负载限制。关键状态上限 2048 字节，使用 Core 的 16 分区、16 通道及 8 条凭据上限，每条分组凭据至多 16 个剂量。超限导致保存失败。读取先验证长度、类别、版本、CRC 和字段格式，再由 Application/Core 验证业务关系、硬件能力及账本有效性。配置 `schemaVersion` 独立于存储格式版本。
+配置整条记录上限 4096 字节，名称上限 255 字节。单区定时时刻受一天 1440 个唯一分钟限制，配置集合和分组成员受总负载限制。PHRT v1 字段布局保持兼容，关键状态上限为 3072 字节。固定字段、满额账本、冷却表和待结算计划合计最多 371 字节。每条请求预算为 `33 + 8 × 剂量数` 字节，包含可靠结束 UTC 元数据。Core 在预留额度前检查最多 64 条和合计 2688 字节，支持 64 条普通请求或 16 条 16 成员分组。读取先验证长度、类别、版本、CRC 和字段格式，再由 Application/Core 验证业务关系、硬件能力及账本有效性。配置 `schemaVersion` 独立于存储格式版本。
+
+NVS 分区为五个 4 KiB 页。保留一个用于回收，四页各有 126 个 32 字节条目。事务回收旧候选后，峰值为两份配置加一份关键状态（11264 字节），或一份配置加两份关键状态（10240 字节）。按最多四个块、索引及块向上取整，每个快照预算额外八个条目，峰值剩至少 128 个条目用于选择值、命名空间、Wi-Fi 等现有项及碎片。此预算按应用快照和日志布局计算，已有设备的可用条目、反复写入和回收时延由实物验证。扩容后的记录数或大小超出旧固件读取限制时，旧固件可能报告存储不可用。升级须保留原 NVS 和 LittleFS。[ESP-IDF 5.5.2 NVS 布局](https://docs.espressif.com/projects/esp-idf/en/v5.5.2/esp32s3/api-reference/storage/nvs_flash.html)
+
+申请记录的动态 RAM 预算按 64 个记录对象、剂量向量增长最多按两倍容量、运行状态与已确认状态、保存候选及复制期间的瞬时副本计算。加上保留元数据和 3072 字节编码缓冲，Rev B 为这条路径预留约 48 KiB 的预算。该估算覆盖应用侧记录与快照分配，设备 Web、SDK、NVS 索引和堆碎片的叠加峰值须上板测量。
 
 20 KiB `nvs` 分区使用 `planthub` 命名空间。配置使用 `config`、`config_next` 两个候选键，关键状态使用 `runtime`、`runtime_next`。每类原 `*_busy` 键保存 1 字节提交选择值，`0x10` 选原键，`0x11` 选 `*_next`。旧开发协议的 `0/1` 报告格式不兼容，保留原数据供独立处置。PHCF、PHRT 的负载和上限沿用版本 1。
 
@@ -117,7 +121,7 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 | GET | `/diagnostics` | 设备诊断 |
 
 - 实现时统一 JSON 字段风格、稳定实体 ID、单位、机器可读错误码和 HTTP 状态码。限制请求体、历史查询范围和分页，按[存储约定](#存储与发布)验证并保存配置。
-- 手动及分组请求使用唯一请求 ID，HTTP `202` 表示已受理。重试须复用原 ID 和原剂量内容，分组使用首次提交的分组 ID 和有序剂量列表。相同内容返回原请求状态或结果，内容冲突拒绝。自动重试限于[请求凭据保留期](PRODUCT_SPEC.md#灌溉规则)，期限外应由用户确认后创建新请求。
+- 手动或分组首次提交须使用设备签发的单次编号，HTTP `202` 表示已受理。重试携带原 ID 和原剂量内容，分组使用原分组 ID 和有序剂量列表。相同内容返回原状态，冲突或原记录已查不到时拒绝。浏览器在提交后 290 秒内可重试原操作，设备的[记录保留规则](PRODUCT_SPEC.md#灌溉规则)独立生效。旧页面须刷新以发起新操作。
 - 配置和控制接口遵循[访问规范](PRODUCT_SPEC.md#访问与首版范围)。业务 API 禁止返回真实 Wi-Fi 密码，并仅开放用户业务配置。物理引脚和设备地址由 `BoardProfile` 管理。
 
 ### 共享业务契约
@@ -130,16 +134,25 @@ LittleFS 挂载 `spiffs` 分区。挂载失败时禁止自动格式化。新文�
 | GET `/monitoring/latest` | `soil` 为土壤读数数组，`air` 为空或空气读数。字段包含采样 UTC 秒、`status`、土壤 `rawAdcCounts` 和 `relativeMoisturePercent`，或空气 `temperatureC`、`humidityPercent` 和 `vpdKPa`。 |
 | GET、POST `/plants`、`/sensors`、`/pumps`、`/zones`、`/groups` | 查询或新增配置项。新增返回 201 及分配后的稳定 `id`。配置项路径追加 `/{id}` 后可用 GET、PUT、DELETE 查询、更新或删除。分区读模型另列 `usedMl`、`reservedMl`、`remainingMl`。 |
 | GET、PUT `/zones/{id}/rule` | 查询及更新分区规则。分区写入包含 `name`、`pumpId`、可空的 `representativeSensorId` 和 `rule`。规则含模式、两类上限、`schedule`、`lowMoisturePercent`、`consecutiveLowReadings`、`smartDoseMl`、`cooldownMs`。定时项为 `minuteOfDay` 和 `targetVolumeMl`。 |
-| GET `/capabilities`、`/sensors/{id}/sample` | 读取逻辑通道列表和探头最新原始读数。标定采集要求 `captureEligible` 且 `sampledAtMs` 晚于本次采集开始时的读数。 |
+| GET `/capabilities`、`/sensors/{id}/sample` | 能力包括逻辑通道、`soilAdc` 的换算比例、有效整数范围和硬件输入映射，以及设备的 `pumpGpios`。标定采集要求 `captureEligible` 且采样晚于本次开始采集时的样本。 |
 | POST `/sensors/calibration`、`/pumps/calibration` | 探头用 `dryRaw`、`wetRaw`、`rawAdcCounts` 预览换算。水泵用 `collectedVolumeMl`、`durationMs` 计算流量。计算无副作用，配置仍通过实体接口保存。 |
-| POST `/irrigation/preview`、`/irrigation/requests` | 单区参数为 `zoneId`、`targetVolumeMl`。组参数为 `groupId`、按成员顺序的 `orderedDosesMl`。预览返回总剂量和计算时长。执行还需 `requestId` 并经过完整规则。新受理返回 202，相同重试返回 200，编号冲突返回 409。 |
+| POST `/irrigation/preview` | 单区参数为 `zoneId`、`targetVolumeMl`。分组参数为 `groupId`、按成员顺序的 `orderedDosesMl`。预览检查当前状态、额度、时限和分组总时长，返回总剂量和时长。分区提供通过同样检查的 `quickDosesMl`。 |
+| POST `/irrigation/tickets` | 以 `{}` 申请一次性请求 ID，状态 201。每次启动最多保留 16 个尚未使用的编号，有效期为 15 秒，使用、过期或单调时间异常后失效。 |
+| POST、PUT `/irrigation/requests` | 首次执行使用 POST 和新签发的 `requestId`，走完整灌溉规则。用 PUT 重试原操作，后端只处理已有记录。新受理为 202，相同内容返回 200，参数冲突和记录已过期分别返回 409 与机器可读原因。 |
 | GET `/irrigation/requests?requestId=…` | 查询同一凭据，`stage` 为 `accepted`、`in_progress` 或 `ended`。可靠结算后才返回最终 `result`。找不到凭据时返回 404。 |
-| GET `/irrigation/status` | 当前 `phase`、活动计划及来源、可用的剩余时长和运行中估算量、`outputAvailable`、`automaticPaused`、`fault`、停泵确认、保存状态及活动分组的成员游标。 |
+| GET `/irrigation/status` | 当前 `phase`、执行编号、活动计划、分区、水泵、通道、来源及活动分组。已确认启动后的运行时长、计划剩余时长、计划进度及估算用水量在证据有效时提供，其他阶段使用可空字段。 |
+| GET `/zones?view=summary`、`/zones?view=automation` | 两种列表均省略快捷剂量计算。自动视图额外提供 `autoRuntime`，含可信等待原因、候选状态、连续低湿次数、冷却剩余毫秒、当天下一计划的分钟数、固定时区和允许时段。手动及分组页沿用默认分区列表获取各成员的合法快捷剂量。 |
 | POST `/irrigation/stop`、`/irrigation/resume`、`/irrigation/unlock` | 请求优先停止并暂停自动、恢复自动、或解除故障锁定。请求体为 `{}`。202 后读取执行状态确认结果。 |
 | GET `/history/irrigation` | `records` 按执行 ID 倒序，每页最多 50 条，使用 `nextBeforeExecutionId` 作为 `beforeExecutionId` 查询参数。首页可发出 `latestPerZone=1` 请求，取得每个分区的最新记录。 |
 | GET、PUT `/settings` | 读取或更新 `sampleIntervalMs`、`dashboardRefreshMs`、`historySampleIntervalMs`、`utcOffsetMinutes`、`autoWindowEnabled`、`autoStartMinute`、`autoEndMinute`，结束支持 1440。 |
+| GET `/settings/defaults` | 从 Core 模型返回 `settings` 默认值及 `consecutiveLowReadings`。 |
+| POST `/settings/restore` | 提交 `target` 预览，智能连续采样次数额外提交 `zoneId`。用预览返回的 `expected` 确认，只从最新配置修改目标字段。当前值改变时返回 `restore_changed`，默认值一致时返回 `unchanged`。需先暂停时返回 202/`pausing`，确认可靠暂停后用同一参数继续。 |
 | GET `/diagnostics` | 配置和关键状态加载结果，以及关键保存和两种历史写入错误。 |
 | GET、PUT `/simulation/sensors` | 仅 Windows 模拟端。输入 `soil1Percent`、`soil2Percent`、`temperatureTenths`、`humidityTenths` 和三路状态 `soil1Status`、`soil2Status`、`airStatus`，状态支持 `success`、`missing`、`failed`、`invalid`。温度与空气湿度输入分别以 0.1 °C 和 0.1% RH 为单位。 |
+
+Web 与调度器在同一个普通服务上下文读取执行视图。运行时已用时长取自启动确认的单调时刻，计划剩余和计划时间进度取自当前执行许可已有绝对截止。运行估算使用本次冻结的流量。停止阶段等待泵控确认，结算阶段保留已确认的停泵时长及估算量。分组当前成员在可靠结算前保持原游标。软件显示与独立泵控任务、硬件计时器及优先停止路径各自执行。历史格式沿用已有记录，分组实时身份只在活动执行和原请求收据内有效。
+
+静态文件由设备按请求从固件提供，浏览器进入业务管理页才载入管理模块。页面状态使用单个串行轮询循环，首页按配置刷新监测，灌溉空闲约 4 秒，首页或灌溉执行中及等待全局停泵时约 0.8 秒。隐藏时暂停，返回前台及网络恢复时同步，网络失败后最长退避 20 秒。状态响应以轮询版本和页面版本丢弃过期回包。历史列表手动分页，概览的最近一条摘要在进入页面、重连或结算状态变化后读取，诊断展开时读取。设备采集、自动调度与留档独立运行。
 | PUT `/simulation/clock` | 仅 Windows 模拟端。以 `rate` 选择 1、4 或 10 倍速度。 |
 | POST `/simulation/shutdown` | 仅 Windows 模拟端。以 `{}` 请求正常进程退出。 |
 

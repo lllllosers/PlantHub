@@ -77,6 +77,7 @@ void loop() {
     deviceClock.service(device.network.status().stationIPv4.has_value());
     if (const auto confirmed = deviceClock.takeUtcConfirmation()) {
         device.history.confirmCleanupUtc(*confirmed);
+        device.scheduler.irrigation().confirmReceiptUtc(*confirmed);
     }
 
     const auto now = platform::Esp32Clock::monotonicMs();

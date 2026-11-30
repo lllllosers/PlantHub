@@ -9,11 +9,13 @@ enum class BootStatus { WaitingForPumps, Initializing, Ready, StorageUnavailable
 
 class IrrigationService {
 public:
-    static constexpr core::MonotonicMs receiptRetentionMs = 600'000;
+    static constexpr core::MonotonicMs receiptRetentionMs = 300'000;
 
     core::Decision requestManual(core::RequestId id, core::ZoneDose dose);
     core::Decision requestGroup(core::RequestId id, core::EntityId groupId,
                                 const std::vector<core::VolumeMl>& orderedDoses);
+    core::Decision previewManual(core::ZoneDose dose, core::MonotonicMs& duration) const;
+    core::Decision previewGroup(core::EntityId id, const std::vector<core::VolumeMl>& doses, core::MonotonicMs& duration);
     void stopAll();
     bool resumeAutomatic();
     bool unlockFault();
@@ -26,6 +28,7 @@ public:
     }
     bool outputAvailable() const { return pump_.outputAvailable(); }
     bool idleForMaintenance() const;
+    void confirmReceiptUtc(core::ClockSample confirmed);
     bool automaticPaused() const;
     core::Fault fault() const;
     bool runtimeSaveFailed() const { return saveFailed_; }
@@ -91,6 +94,8 @@ private:
     std::optional<core::MonotonicMs> lastFailureMs_;
     std::optional<core::ClockSample> lastClock_;
     std::optional<core::ClockSample> utcAnchor_;
+    std::optional<core::ClockSample> confirmedUtc_;
+    std::optional<core::MonotonicMs> restorePauseAt_;
     bool monotonicValid_ = true;
 };
 

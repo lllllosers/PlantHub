@@ -58,8 +58,6 @@ public:
     void priorityStop(core::StopRequest request) override;
     bool allPumpsVerifiedOff() const override { return !active_; }
     std::optional<app::PumpEvent> pollEvent() override;
-    std::optional<core::MonotonicMs> remainingMs() const;
-    std::optional<double> estimatedVolumeMl() const;
 
 private:
     void observe();

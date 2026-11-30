@@ -17,6 +17,10 @@ constexpr std::size_t headerBytes = 12;
 constexpr std::size_t checksumBytes = 4;
 constexpr std::size_t overhead = headerBytes + checksumBytes;
 constexpr std::size_t maxNameBytes = 255;
+// 全部固定字段、满额度/冷却表及带触发据的未结算计划。
+constexpr std::size_t runtimeBaseBytes = overhead + 1 + 1 + 14 + 2 + 10 * CriticalState::maxTrackedZones +
+    1 + 62 + 8 + 2 + 4 * CriticalState::maxTrackedZones + 2 + 2 * CriticalState::maxTrackedChannels + 2 + 2 + 2;
+static_assert(runtimeBaseBytes + CriticalState::receiptByteBudget <= maxRuntimeBytes);
 
 template <bool Reading>
 class Archive {
@@ -338,6 +342,7 @@ std::optional<SnapshotBytes> encodeConfig(const application::ConfigSnapshot& sna
 }
 
 std::optional<SnapshotBytes> encodeRuntime(const application::RuntimeSnapshot& snapshot) {
+    if (!snapshot.critical.fitsReceipts()) return {};
     return encode(snapshot, runtimeMagic, maxRuntimeBytes, runtimeFields);
 }
 

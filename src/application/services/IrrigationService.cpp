@@ -86,6 +86,9 @@ void IrrigationService::load(core::ClockSample now) {
 
 void IrrigationService::observeRetentionClock(core::ClockSample now) {
     monotonicValid_ = !lastClock_ || now.monotonicMs >= lastClock_->monotonicMs;
+    if (confirmedUtc_ && (!monotonicValid_ || !core::consistentClockSamples(*confirmedUtc_, now))) {
+        confirmedUtc_.reset();
+    }
     if (!monotonicValid_) {
         utcAnchor_.reset();
         return;
@@ -95,6 +98,11 @@ void IrrigationService::observeRetentionClock(core::ClockSample now) {
         utcAnchor_ = now.utc ? std::optional{now} : std::nullopt;
     }
     lastClock_ = now;
+}
+
+void IrrigationService::confirmReceiptUtc(core::ClockSample confirmed) {
+    observeRetentionClock(confirmed);
+    if (monotonicValid_ && confirmed.utc && !confirmedUtc_) confirmedUtc_ = confirmed;
 }
 
 void IrrigationService::refresh(core::ClockSample now) {
@@ -205,7 +213,20 @@ core::Decision IrrigationService::requestGroup(core::RequestId id, core::EntityI
     return engine_->acceptGroup(configuration_.current()->config, id, groupId, orderedDoses);
 }
 
+core::Decision IrrigationService::previewManual(core::ZoneDose dose, core::MonotonicMs& duration) const {
+    if (const auto gate = requestGate(0); !gate) return gate;
+    return engine_->previewManual(configuration_.current()->config, dose, duration);
+}
+
+core::Decision IrrigationService::previewGroup(core::EntityId id, const std::vector<core::VolumeMl>& doses,
+                                               core::MonotonicMs& duration) {
+    if (const auto gate = requestGate(0); !gate) return gate;
+    return engine_->acceptGroup(configuration_.current()->config, 1, id, doses, &duration);
+}
+
 bool IrrigationService::resumeAutomatic() {
+    const auto now = clock_.now().monotonicMs;
+    if (restorePauseAt_ && (now < *restorePauseAt_ || now - *restorePauseAt_ < 20'000)) return false;
     if (!canConfigure() || resumePending_ || unlockPending_ || !engine_->resumeAutomatic()) {
         return false;
     }
@@ -258,16 +279,15 @@ void IrrigationService::expireReceipts(core::ClockSample now) {
     }
     const bool stable = utcAnchor_ && core::consistentClockSamples(*utcAnchor_, now) &&
                         now.monotonicMs - utcAnchor_->monotonicMs >= core::clockConfirmationMs;
+    const bool trusted = confirmedUtc_ && core::consistentClockSamples(*confirmedUtc_, now) &&
+                         now.monotonicMs - confirmedUtc_->monotonicMs >= core::clockConfirmationMs;
     retained_.erase(std::remove_if(retained_.begin(), retained_.end(), [&](const auto& entry) {
-        if (now.monotonicMs < entry.sinceMs || now.monotonicMs - entry.sinceMs <= receiptRetentionMs) {
-            return false;
-        }
+        if (now.monotonicMs < entry.sinceMs) return false;
         const auto priorUtc = entry.persisted.reliableEndUtc;
-        if (entry.recovered && priorUtc &&
-            (!stable || *now.utc < *priorUtc ||
-             static_cast<std::uint64_t>(*now.utc) - static_cast<std::uint64_t>(*priorUtc) <= receiptRetentionMs / 1'000)) {
-            return false;
-        }
+        const bool elapsedUtc = stable && priorUtc && *now.utc >= *priorUtc &&
+            static_cast<std::uint64_t>(*now.utc) - static_cast<std::uint64_t>(*priorUtc) > receiptRetentionMs / 1'000;
+        const bool elapsedMonotonic = now.monotonicMs - entry.sinceMs >= receiptRetentionMs;
+        if (entry.recovered && priorUtc ? !elapsedUtc || (!trusted && !elapsedMonotonic) : !elapsedMonotonic) return false;
         if (!engine_->forgetManualRequest(entry.persisted.requestId)) {
             return false;
         }

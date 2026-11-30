@@ -102,7 +102,12 @@ struct ManualReceipt {
 struct CriticalState {
     static constexpr std::size_t maxTrackedZones = 16;
     static constexpr std::size_t maxTrackedChannels = 16;
-    static constexpr std::size_t maxManualReceipts = 8;
+    static constexpr std::size_t maxManualReceipts = 64;
+    static constexpr std::size_t receiptByteBudget = 2688;
+
+    // PHRT 为每条记录预留完整结束时间元数据，包括尚在执行的请求。
+    static constexpr std::size_t receiptBytes(std::size_t doses) { return 33 + 8 * doses; }
+    bool fitsReceipts(std::size_t additionalDoses = 0) const;
 
     std::optional<QuotaDate> date;
     std::vector<ZoneUsage> usage;
@@ -136,6 +141,26 @@ struct StopRequest {
 
 enum class StopEvidence { NeverStarted, Measured, Unknown };
 
+struct ExecutionTiming {
+    std::optional<MonotonicMs> elapsedMs;
+    std::optional<MonotonicMs> remainingMs;
+    std::optional<MonotonicMs> plannedProgressMs;
+    std::optional<double> estimatedVolumeMl;
+};
+
+enum class AutomaticState {
+    Off, Unavailable, Paused, Fault, TimeUnknown, OutsideWindow, Incomplete, Busy, Cooling, WaitingSample,
+    Wet, Counting, Queued, Quota, Schedule, Executing, DateProtected
+};
+
+struct AutomaticView {
+    AutomaticState state;
+    std::optional<std::uint32_t> lowReadings;
+    bool candidate = false;
+    std::optional<MonotonicMs> coolingMs{};
+    std::optional<std::uint16_t> nextMinuteOfDay{};
+};
+
 struct PumpStopped {
     ExecutionId executionId = 0;
     // Measured 为实际停止时刻。其他证据为确认关闭的时刻。均使用本次启动周期的单调时间。
@@ -158,11 +183,16 @@ public:
     Phase phase() const { return phase_; }
     bool groupActive() const { return group_.has_value(); }
     std::optional<std::pair<RequestId, std::size_t>> groupProgress() const {
+        if (phase_ == Phase::Settling) return settlingGroup_;
         if (!group_) return {};
         return std::pair{group_->id, group_->member};
     }
     bool stateReliable() const { return available() && !dirty_ && !inFlight_ && !saveFailed_; }
     std::optional<IrrigationPlan> activePlan() const;
+    std::optional<IrrigationPlan> displayPlan() const;
+    ExecutionTiming executionTiming(MonotonicMs sampledAt) const;
+    AutomaticView automaticView(const SystemConfig& config, const IrrigationZone& zone,
+                                ClockSample sampled, const SensorReading* reading) const;
     std::optional<VolumeMl> remaining(EntityId zoneId, VolumeMl dailyLimitMl) const;
 
     // 单次只允许一个保存，确认对应快照。应用元数据变更也可请求保存。
@@ -178,7 +208,8 @@ public:
     Decision accept(const SystemConfig& config, const IrrigationRequest& request);
     Decision acceptAutomatic(const SystemConfig& config);
     Decision acceptGroup(const SystemConfig& config, RequestId id, EntityId groupId,
-                         const std::vector<VolumeMl>& orderedDoses);
+                         const std::vector<VolumeMl>& orderedDoses, MonotonicMs* preview = nullptr);
+    Decision previewManual(const SystemConfig& config, ZoneDose dose, MonotonicMs& duration) const;
     Decision advanceGroup(const SystemConfig& config);
     bool forgetManualRequest(RequestId id);
 
@@ -217,6 +248,8 @@ private:
     bool available() const;
     bool dateReady() const;
     bool cooling(const IrrigationZone& zone, LogicalChannel channel, MonotonicMs atMs) const;
+    std::optional<MonotonicMs> coolingRemaining(const IrrigationZone& zone, LogicalChannel channel,
+                                                MonotonicMs atMs) const;
     void recoverPending();
     void observeSchedule(const SystemConfig& config, bool continuous, bool enteredNextMinute);
     void clearAutomatic();
@@ -242,6 +275,8 @@ private:
     std::optional<Execution> execution_;
     std::optional<GroupRun> group_;
     std::optional<IrrigationRecord> settlingRecord_;
+    std::optional<IrrigationPlan> settlingPlan_;
+    std::optional<std::pair<RequestId, std::size_t>> settlingGroup_;
     std::optional<IrrigationRecord> record_;
     bool dirty_ = false;
     bool saveFailed_ = false;

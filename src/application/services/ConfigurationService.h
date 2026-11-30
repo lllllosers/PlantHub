@@ -4,7 +4,7 @@
 
 namespace planthub::application {
 
-enum class ConfigChange { Applied, Unavailable, Busy, Invalid, Identity, AccountingBinding, SaveFailed };
+enum class ConfigChange { Applied, Unavailable, Busy, Invalid, Identity, AccountingBinding, SaveFailed, AwaitingPause };
 
 struct ConfigResult {
     ConfigChange status;

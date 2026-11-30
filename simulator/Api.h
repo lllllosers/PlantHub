@@ -3,6 +3,7 @@
 #include "HttpServer.h"
 #include "HostPlatform.h"
 #include "application/services/IrrigationScheduler.h"
+#include <random>
 
 namespace planthub::simulator {
 
@@ -23,6 +24,11 @@ private:
     const HostPump& pump_;
     const HostStorage& storage_;
     const fs::path frontend_;
+    web::RequestTickets requestTickets_{[] {
+        std::random_device random;
+        const auto high = static_cast<core::RequestId>(random());
+        return (high << 32) | random();
+    }};
     bool shutdown_ = false;
 };
 

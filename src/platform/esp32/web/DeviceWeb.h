@@ -13,8 +13,7 @@ namespace planthub::platform {
 class DeviceWeb final : private WebServer {
 public:
     DeviceWeb(application::IrrigationScheduler& scheduler, const Esp32Clock& clock, Esp32Network& network,
-              const Esp32PumpController& pump, const LittleFsHistory& history)
-        : WebServer(80), scheduler_(scheduler), clock_(clock), network_(network), pump_(pump), history_(history) {}
+              const Esp32PumpController& pump, const LittleFsHistory& history);
 
     void start();
     void service();
@@ -46,6 +45,7 @@ private:
     Esp32Network& network_;
     const Esp32PumpController& pump_;
     const LittleFsHistory& history_;
+    web::RequestTickets requestTickets_;
     std::string input_;
     String responseHeader_;
     std::string responseBody_;

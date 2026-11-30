@@ -40,6 +40,7 @@
       <a href="#history"><svg aria-hidden="true"><use href="#history-icon"></use></svg>历史</a>
       <a href="#settings"><svg aria-hidden="true"><use href="#settings-icon"></use></svg>设置</a>
     </nav>
+    <p id="state-age" class="feedback" role="status" data-tone="warn">正在确认设备状态。</p>
     <main id="page" aria-label="PlantHub 内容"></main>
     <footer><span>PlantHub</span><span id="footer-mode"></span></footer>
   </div>
@@ -58,6 +59,20 @@
         <button type="submit" class="editor-save">保存</button>
       </div>
     </form>
+  </dialog>
+  <dialog id="restore-default" aria-labelledby="restore-title">
+    <div class="editor-header">
+      <h2 id="restore-title">确认恢复系统默认值</h2>
+      <button type="button" class="danger modal-stop">停止灌溉</button>
+    </div>
+    <p class="feedback modal-stop-feedback" role="status" hidden></p>
+    <div class="restore-changes"></div>
+    <p class="description restore-impact"></p>
+    <p class="feedback restore-feedback" role="status" hidden></p>
+    <div class="actions">
+      <button type="button" class="secondary restore-cancel">取消</button>
+      <button type="button" class="restore-apply">确认恢复</button>
+    </div>
   </dialog>
 </body>
 </html>

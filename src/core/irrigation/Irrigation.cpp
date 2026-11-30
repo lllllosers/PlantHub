@@ -47,6 +47,27 @@ std::optional<IrrigationPlan> Irrigation::activePlan() const {
     return state_.pending;
 }
 
+std::optional<IrrigationPlan> Irrigation::displayPlan() const {
+    return phase_ == Phase::Settling ? settlingPlan_ : state_.pending;
+}
+
+ExecutionTiming Irrigation::executionTiming(MonotonicMs sampledAt) const {
+    if (phase_ == Phase::Settling && settlingRecord_) {
+        const auto duration = settlingRecord_->actualDurationMs;
+        return {duration, {}, {}, settlingRecord_->estimatedVolumeMl};
+    }
+    if (phase_ != Phase::Running || !monotonicValid_ || sampledAt < now_ || !state_.pending ||
+        !execution_ || !execution_->permit || !execution_->startedMs) return {};
+    const auto& permit = *execution_->permit;
+    const auto started = *execution_->startedMs;
+    if (permit.plan.executionId != state_.pending->executionId || sampledAt < started ||
+        started >= permit.plannedStopMs || sampledAt > permit.hardStopMs) return {};
+    const auto clock = std::min(sampledAt, permit.plannedStopMs);
+    const auto elapsed = clock - started;
+    return {elapsed, permit.plannedStopMs - clock, clock - permit.issuedAtMs,
+            estimateVolumeMl(permit.plan.flowMlPerMin, static_cast<DurationMs>(elapsed))};
+}
+
 std::optional<VolumeMl> Irrigation::remaining(EntityId zoneId, VolumeMl dailyLimitMl) const {
     if (!dateReady() || phase_ == Phase::Settling || saveFailed_) {
         return std::nullopt;
@@ -249,7 +270,7 @@ Decision Irrigation::accept(const SystemConfig& config, const IrrigationRequest&
     if (!decision) {
         return decision;
     }
-    if (request.source == IrrigationSource::Manual && state_.manualReceipts.size() >= CriticalState::maxManualReceipts) {
+    if (request.source == IrrigationSource::Manual && !state_.fitsReceipts(1)) {
         return {Rejection::Capacity};
     }
     const auto reserved = reserve(config, plan);
@@ -259,13 +280,24 @@ Decision Irrigation::accept(const SystemConfig& config, const IrrigationRequest&
     return reserved;
 }
 
+Decision Irrigation::previewManual(const SystemConfig& config, ZoneDose dose, MonotonicMs& duration) const {
+    if (group_) return {Rejection::Busy};
+    IrrigationPlan plan;
+    const auto checked = check(config, {1, IrrigationSource::Manual, dose, {}}, plan);
+    if (!checked) return checked;
+    if (!state_.fitsReceipts(1)) return {Rejection::Capacity};
+    if (state_.lastExecutionId == std::numeric_limits<ExecutionId>::max()) return {Rejection::FaultLocked};
+    duration = plan.plannedMs;
+    return {};
+}
+
 Decision Irrigation::acceptGroup(const SystemConfig& config, RequestId id, EntityId groupId,
-                                 const std::vector<VolumeMl>& orderedDoses) {
+                                 const std::vector<VolumeMl>& orderedDoses, MonotonicMs* preview) {
     if (!id || !groupId || orderedDoses.size() > CriticalState::maxTrackedZones) {
         return {Rejection::InvalidRequest};
     }
     const auto previous = findReceipt(state_.manualReceipts, id);
-    if (previous != state_.manualReceipts.end()) {
+    if (!preview && previous != state_.manualReceipts.end()) {
         if (previous->groupId != groupId || previous->doses.size() != orderedDoses.size()) {
             return {Rejection::RequestConflict};
         }
@@ -290,7 +322,7 @@ Decision Irrigation::acceptGroup(const SystemConfig& config, RequestId id, Entit
     if (group_) {
         return {Rejection::Busy};
     }
-    if (state_.manualReceipts.size() >= CriticalState::maxManualReceipts) {
+    if (!state_.fitsReceipts(doses.size())) {
         return {Rejection::Capacity};
     }
 
@@ -330,6 +362,11 @@ Decision Irrigation::acceptGroup(const SystemConfig& config, RequestId id, Entit
         additionalRecentZones + configuredRecentZoneCount(config) > CriticalState::maxTrackedZones ||
         additionalRecentChannels + recentChannels.size() > CriticalState::maxTrackedChannels) {
         return {Rejection::Capacity};
+    }
+    if (preview) {
+        if (state_.lastExecutionId == std::numeric_limits<ExecutionId>::max()) return {Rejection::FaultLocked};
+        *preview = groupDurationMs;
+        return {};
     }
     const auto reserved = reserve(config, first);
     if (reserved) {
@@ -598,6 +635,8 @@ void Irrigation::settle(StopEvidence evidence, std::optional<DurationMs> duratio
         rememberWatering(plan, endMs);
     }
 
+    settlingPlan_ = plan;
+    settlingGroup_ = groupProgress();
     if (group_) {
         const auto& receipt = *findReceipt(state_.manualReceipts, group_->id);
         if (result != IrrigationResult::Completed || ++group_->member == receipt.doses.size()) {

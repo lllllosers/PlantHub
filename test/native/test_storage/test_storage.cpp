@@ -129,15 +129,15 @@ RuntimeSnapshot typicalRuntime() {
     return snapshot;
 }
 
-RuntimeSnapshot groupRuntime(std::size_t members) {
+RuntimeSnapshot groupRuntime(std::size_t members, std::size_t receipts = 8) {
     auto snapshot = typicalRuntime();
     auto& state = snapshot.critical;
     state.pending = IrrigationPlan{highExecution, {0, IrrigationSource::Smart, {2, 10}, Trigger{20001, 421, 99}},
                                    2, 2, 601.5f, 997, 5000, 20001};
     state.manualReceipts.clear();
     snapshot.receiptRetention.clear();
-    for (RequestId i = 0; i < CriticalState::maxManualReceipts; ++i) {
-        ManualReceipt receipt{highRequest + i, 91, {}, RequestStage::Ended, IrrigationResult::Stopped};
+    for (RequestId i = 0; i < receipts; ++i) {
+        ManualReceipt receipt{highRequest + i, members == 1 ? 0u : 91u, {}, RequestStage::Ended, IrrigationResult::Stopped};
         for (auto zone = static_cast<EntityId>(members); zone > 0; --zone) {
             receipt.doses.push_back({zone, 10 + zone});
         }
@@ -292,9 +292,11 @@ void test_write_rejects_names_payload_and_receipts_beyond_capacity() {
     TEST_ASSERT_TRUE(validateConfig(config.config, channelsFor(12)).error == ConfigError::None);
     TEST_ASSERT_FALSE(encodeConfig(config).has_value());
     auto runtime = groupRuntime(12);
-    runtime.critical.manualReceipts.push_back(runtime.critical.manualReceipts.back());
+    while (runtime.critical.manualReceipts.size() < 24) {
+        runtime.critical.manualReceipts.push_back(runtime.critical.manualReceipts.back());
+    }
     TEST_ASSERT_FALSE(encodeRuntime(runtime).has_value());
-    runtime.critical.manualReceipts.pop_back();
+    runtime = groupRuntime(12);
     runtime.critical.manualReceipts.front().doses.resize(17);
     TEST_ASSERT_FALSE(encodeRuntime(runtime).has_value());
 }
@@ -534,8 +536,7 @@ void test_write_failure_and_unavailable_worker_complete_with_failure() {
     const auto unavailable = saves.poll();
     TEST_ASSERT_TRUE(unavailable.has_value() && !unavailable->reliable);
     TEST_ASSERT_EQUAL_UINT64(4, unavailable->id);
-    auto oversized = groupRuntime(16);
-    oversized.critical.manualReceipts.push_back({});
+    const auto oversized = groupRuntime(16, 17);
     TEST_ASSERT_TRUE(saves.submit(5, oversized, true));
     const auto rejected = saves.poll();
     TEST_ASSERT_TRUE(rejected.has_value() && !rejected->reliable);
@@ -631,7 +632,7 @@ void test_capacity_fixtures_measure_formal_encoding() {
     auto noCooling = runtime;
     noCooling.critical.recentlyWateredZones.clear();
     noCooling.critical.recentlyUsedChannels.clear();
-    auto maxState = groupRuntime(16);
+    auto maxState = groupRuntime(16, 16);
     maxState.critical.usage.clear();
     maxState.critical.recentlyWateredZones.clear();
     maxState.critical.recentlyUsedChannels.clear();
@@ -647,6 +648,18 @@ void test_capacity_fixtures_measure_formal_encoding() {
     TEST_ASSERT_TRUE(maxBytes.has_value());
     TEST_ASSERT_TRUE(Irrigation(channelsFor(16), Recovery::Loaded, 10, maxState.critical)
                          .recoveryStatus() == Recovery::Loaded);
+    TEST_ASSERT_FALSE(maxState.critical.fitsReceipts(16));
+    auto single = maxState;
+    const auto ordinary = groupRuntime(1, 64);
+    single.critical.manualReceipts = ordinary.critical.manualReceipts;
+    single.receiptRetention = ordinary.receiptRetention;
+    for (auto& stamp : single.receiptRetention) stamp.reliableEndUtc = highUtc;
+    const auto singleBytes = encodeRuntime(single);
+    TEST_ASSERT_TRUE(singleBytes.has_value());
+    TEST_ASSERT_EQUAL_UINT(64, decodeRuntime(*singleBytes).snapshot->critical.manualReceipts.size());
+    TEST_ASSERT_FALSE(single.critical.fitsReceipts(1));
+    TEST_ASSERT_TRUE(maxBytes->size() <= maxRuntimeBytes);
+    TEST_ASSERT_TRUE(singleBytes->size() <= maxRuntimeBytes);
     const auto grouped = groupRuntime(12);
     auto withoutReceipts = grouped;
     withoutReceipts.critical.manualReceipts.clear();
@@ -654,11 +667,11 @@ void test_capacity_fixtures_measure_formal_encoding() {
     char report[224];
     std::snprintf(report, sizeof(report),
         "Snapshot bytes: defaults=%zu plants2=%zu plants7=%zu plants12=%zu runtime=%zu "
-        "r08=%zu group12x8=%zu receipt_delta=%zu runtime16=%zu",
+        "r08=%zu group12x8=%zu receipt_delta=%zu group16x16=%zu single64=%zu",
         encodeConfig({})->size(), encodeConfig(completeConfig(2))->size(), encodeConfig(completeConfig(7))->size(),
         encodeConfig(completeConfig(12))->size(), encodeRuntime(runtime)->size(),
         encodeRuntime(runtime)->size() - encodeRuntime(noCooling)->size(), encodeRuntime(grouped)->size(),
-        encodeRuntime(grouped)->size() - encodeRuntime(withoutReceipts)->size(), maxBytes->size());
+        encodeRuntime(grouped)->size() - encodeRuntime(withoutReceipts)->size(), maxBytes->size(), singleBytes->size());
     TEST_MESSAGE(report);
     TEST_ASSERT_TRUE(maxBytes->size() < maxRuntimeBytes);
 

@@ -186,17 +186,87 @@ void Irrigation::observeSchedule(const SystemConfig& config, bool continuous, bo
 }
 
 bool Irrigation::cooling(const IrrigationZone& zone, LogicalChannel channel, MonotonicMs atMs) const {
+    return coolingRemaining(zone, channel, atMs).has_value();
+}
+
+std::optional<MonotonicMs> Irrigation::coolingRemaining(const IrrigationZone& zone, LogicalChannel channel,
+                                                        MonotonicMs atMs) const {
     const auto duration = zone.rule.cooldownMs.value_or(0);
-    const auto stillCooling = [atMs, duration](const auto& identities, const auto& ends, auto identity) {
+    const auto remaining = [atMs, duration](const auto& identities, const auto& ends, auto identity)
+        -> std::optional<MonotonicMs> {
         const auto found = std::find(identities.begin(), identities.end(), identity);
-        if (found == identities.end()) {
-            return false;
-        }
+        if (found == identities.end()) return {};
         const auto end = ends[static_cast<std::size_t>(found - identities.begin())];
-        return atMs <= end || atMs - end < duration;
+        if (atMs <= end) return duration;
+        if (atMs - end < duration) return duration - (atMs - end);
+        return {};
     };
-    return stillCooling(state_.recentlyWateredZones, recentZoneEnds_, zone.id) ||
-           stillCooling(state_.recentlyUsedChannels, recentChannelEnds_, channel);
+    const auto byZone = remaining(state_.recentlyWateredZones, recentZoneEnds_, zone.id);
+    const auto byChannel = remaining(state_.recentlyUsedChannels, recentChannelEnds_, channel);
+    return std::max(byZone, byChannel);
+}
+
+AutomaticView Irrigation::automaticView(const SystemConfig& config, const IrrigationZone& zone,
+                                        ClockSample sampled, const SensorReading* reading) const {
+    using View = AutomaticState;
+    if (zone.rule.mode == AutoMode::Off) return {View::Off, {}};
+    const auto plan = displayPlan();
+    if (plan && plan->request.source != IrrigationSource::Manual && plan->request.dose.zoneId == zone.id)
+        return {View::Executing, {}};
+    if (state_.fault != Fault::None) return {View::Fault, {}};
+    if (state_.autoPaused) return {View::Paused, {}};
+    if (!available() || saveFailed_) return {View::Unavailable, {}};
+    if (!dateReady() || !previousClock_ || config.utcOffsetMinutes != offsetMinutes_ ||
+        !consistentClockSamples(*previousClock_, sampled)) return {View::TimeUnknown, {}};
+    const auto local = localTime(*sampled.utc, offsetMinutes_);
+    if (!local || local->day != state_.date->day) return {View::TimeUnknown, {}};
+    const auto source = zone.rule.mode == AutoMode::Smart ? IrrigationSource::Smart : IrrigationSource::Scheduled;
+    if (checkZoneReadiness(config, channels_, zone.id, source) != ZoneReadiness::Ready)
+        return {View::Incomplete, {}};
+    const auto& window = config.autoIrrigationWindow;
+    if (!window.allows(local->minute)) return {View::OutsideWindow, {}};
+    const bool busy = phase_ != Phase::Idle || group_ || !stateReliable();
+    const auto candidate = std::find_if(candidates_.begin(), candidates_.end(), [&](const auto& request) {
+        return request.source == source && request.dose.zoneId == zone.id;
+    });
+    const auto remainingQuota = remaining(zone.id, *zone.rule.dailyLimitMl);
+    if (source == IrrigationSource::Scheduled) {
+        if (state_.date->schedulesSuspended) return {View::DateProtected, {}};
+        if (candidate != candidates_.end() && candidate->trigger->minute == local->minute)
+            return {busy ? View::Busy : View::Queued, {}, true};
+        if (busy) return {View::Busy, {}};
+        if (remainingQuota == 0) return {View::Quota, {}};
+        AutomaticView result{View::Schedule, {}};
+        for (const auto& slot : zone.rule.schedule) {
+            if (slot.minuteOfDay <= local->minute ||
+                (state_.date->consumedThroughMinute && slot.minuteOfDay <= *state_.date->consumedThroughMinute) ||
+                !window.allows(slot.minuteOfDay) || !slot.targetVolumeMl ||
+                (remainingQuota && *slot.targetVolumeMl > *remainingQuota)) continue;
+            if (!result.nextMinuteOfDay || slot.minuteOfDay < *result.nextMinuteOfDay) result.nextMinuteOfDay = slot.minuteOfDay;
+        }
+        return result;
+    }
+
+    const auto channel = *findById(config.pumps, zone.pumpId)->channel;
+    const auto cooling = coolingRemaining(zone, channel, sampled.monotonicMs);
+    if (cooling) return {View::Cooling, {}, false, cooling};
+    if (remainingQuota && *remainingQuota < *zone.rule.smartDoseMl) return {View::Quota, {}};
+    const auto evidence = std::find_if(soil_.begin(), soil_.end(), [&](const auto& entry) { return entry.zoneId == zone.id; });
+    const auto* soil = reading ? std::get_if<SoilReading>(&reading->data) : nullptr;
+    const bool valid = soil && soil->sensorId == *zone.representativeSensorId &&
+        soil->status == ReadingStatus::Valid && soil->moisturePercent &&
+        std::isfinite(*soil->moisturePercent) && *soil->moisturePercent >= 0 && *soil->moisturePercent <= 100 &&
+        evidence != soil_.end() && evidence->lastSample == reading->sampledAtMs &&
+        reading->sampledAtMs <= sampled.monotonicMs && reading->sampledAtMs > automaticAfterMs_ &&
+        sampled.monotonicMs - reading->sampledAtMs <= config.readingValidityMs() &&
+        !this->cooling(zone, channel, reading->sampledAtMs);
+    if (!valid) return {busy ? View::Busy : View::WaitingSample, {}};
+    if (*soil->moisturePercent >= *zone.rule.lowMoisturePercent) return {busy ? View::Busy : View::Wet, 0};
+    if (!evidence->latestLow) return {busy ? View::Busy : View::WaitingSample, {}};
+    const bool queued = candidate != candidates_.end() && candidate->trigger->sampleMs == reading->sampledAtMs;
+    if (queued) return {busy ? View::Busy : View::Queued, zone.rule.consecutiveLowReadings, true};
+    if (evidence->consecutive == 0) return {busy ? View::Busy : View::WaitingSample, {}};
+    return {busy ? View::Busy : View::Counting, evidence->consecutive};
 }
 
 void Irrigation::observeSoil(const SystemConfig& config, EntityId zoneId, const SensorReading* reading) {

@@ -92,6 +92,17 @@ bool Irrigation::available() const {
     return recovery_ == Recovery::FirstInitialization || recovery_ == Recovery::Loaded;
 }
 
+bool CriticalState::fitsReceipts(std::size_t additionalDoses) const {
+    if (manualReceipts.size() > maxManualReceipts || additionalDoses > maxTrackedZones ||
+        (additionalDoses && manualReceipts.size() == maxManualReceipts)) return false;
+    std::size_t bytes = additionalDoses ? receiptBytes(additionalDoses) : 0;
+    for (const auto& receipt : manualReceipts) {
+        if (receipt.doses.size() > maxTrackedZones) return false;
+        bytes += receiptBytes(receipt.doses.size());
+    }
+    return bytes <= receiptByteBudget;
+}
+
 bool Irrigation::validState() const {
     const auto validChannel = [this](LogicalChannel channel) {
         return std::find(channels_.pumpChannels.begin(), channels_.pumpChannels.end(), channel) !=
@@ -100,7 +111,7 @@ bool Irrigation::validState() const {
     if (!validFault(state_.fault) || state_.usage.size() > CriticalState::maxTrackedZones ||
         state_.recentlyWateredZones.size() > CriticalState::maxTrackedZones ||
         state_.recentlyUsedChannels.size() > CriticalState::maxTrackedChannels ||
-        state_.manualReceipts.size() > CriticalState::maxManualReceipts) {
+        !state_.fitsReceipts()) {
         return false;
     }
     if (state_.date) {
@@ -223,6 +234,8 @@ bool Irrigation::finishSave(SaveId id, bool reliable) {
     if (!dirty_ && phase_ == Phase::Settling) {
         phase_ = Phase::Idle;
         record_ = std::exchange(settlingRecord_, std::nullopt);
+        settlingPlan_.reset();
+        settlingGroup_.reset();
     }
     return true;
 }

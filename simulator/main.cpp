@@ -98,6 +98,7 @@ int wmain(int argc, wchar_t* argv[]) {
         app::IrrigationScheduler scheduler({{1, 2}, {1, 2}}, clock, sensors, pump, storage.config,
                                            storage.runtime, storage.history);
         Api api(scheduler, clock, sensors, pump, storage, options.frontend);
+        scheduler.irrigation().confirmReceiptUtc(clock.now());
         const auto handle = [&](const Request& request) { return api.handle(request); };
         const PollWait wait;
         SetConsoleCtrlHandler(onConsole, TRUE);

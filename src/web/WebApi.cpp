@@ -100,7 +100,8 @@ constexpr std::string_view rejections[] = {
     "request_conflict", "outside_auto_window", "output_disabled"
 };
 constexpr std::string_view changes[] = {
-    "applied", "configuration_unavailable", "busy", "invalid_config", "identity", "accounting_binding", "save_failed"
+    "applied", "configuration_unavailable", "busy", "invalid_config", "identity", "accounting_binding", "save_failed",
+    "awaiting_pause"
 };
 
 Response error(int status, std::string_view code) {
@@ -301,6 +302,68 @@ std::string settings(const SystemConfig& config) {
                    {"autoEndMinute", number(window.endMinute)}});
 }
 
+Response restoreSettings(app::IrrigationScheduler& scheduler, SystemConfig candidate, const Fields& fields) {
+    const auto& target = required(fields, "target");
+    if (target.kind != Field::Kind::String) return error(422, "invalid_fields");
+    const auto scope = std::string_view(target.text);
+    const auto zoneId = integer<EntityId>(fields, "zoneId");
+    const auto expected = fields.find("expected");
+    const bool applying = expected != fields.end();
+    if (fields.size() != 1u + applying + (scope == "consecutiveLowReadings") ||
+        (applying && expected->second.kind != Field::Kind::String)) return error(422, "invalid_fields");
+    const SystemConfig defaults;
+    std::vector<std::string> values;
+    std::vector<std::string> entries;
+    bool changed = false;
+    bool requiresPause = false;
+    const auto field = [&](std::string_view key, auto& actual, auto desired, bool affectsAutomatic) {
+        const auto format = [](auto value) {
+            if constexpr (std::is_same_v<decltype(value), bool>) return boolean(value);
+            else return number(value);
+        };
+        const auto before = format(actual);
+        const auto after = format(desired);
+        values.push_back(before);
+        entries.push_back(object({{"field", quote(key)}, {"current", before}, {"defaultValue", after}}));
+        changed |= actual != desired;
+        requiresPause |= affectsAutomatic && actual != desired;
+        actual = desired;
+    };
+    if (scope == "monitoring" || scope == "sampleIntervalMs")
+        field("sampleIntervalMs", candidate.sampleIntervalMs, defaults.sampleIntervalMs, true);
+    if (scope == "monitoring" || scope == "dashboardRefreshMs")
+        field("dashboardRefreshMs", candidate.dashboardRefreshMs, defaults.dashboardRefreshMs, false);
+    if (scope == "monitoring" || scope == "historySampleIntervalMs")
+        field("historySampleIntervalMs", candidate.historySampleIntervalMs, defaults.historySampleIntervalMs, false);
+    if (scope == "time" || scope == "utcOffsetMinutes")
+        field("utcOffsetMinutes", candidate.utcOffsetMinutes, defaults.utcOffsetMinutes, true);
+    if (scope == "autoWindow" || scope == "autoWindowEnabled")
+        field("autoWindowEnabled", candidate.autoIrrigationWindow.enabled, defaults.autoIrrigationWindow.enabled, true);
+    if (scope == "autoWindow" || scope == "autoStartMinute")
+        field("autoStartMinute", candidate.autoIrrigationWindow.startMinute, defaults.autoIrrigationWindow.startMinute, true);
+    if (scope == "autoWindow" || scope == "autoEndMinute")
+        field("autoEndMinute", candidate.autoIrrigationWindow.endMinute, defaults.autoIrrigationWindow.endMinute, true);
+    if (scope == "consecutiveLowReadings") {
+        if (!zoneId) return error(422, "invalid_fields");
+        const auto zone = std::find_if(candidate.zones.begin(), candidate.zones.end(),
+                                       [&](const auto& item) { return item.id == *zoneId; });
+        if (zone == candidate.zones.end()) return error(404, "not_found");
+        field("consecutiveLowReadings", zone->rule.consecutiveLowReadings, IrrigationRule{}.consecutiveLowReadings, true);
+    }
+    if (entries.empty() || (scope != "consecutiveLowReadings" && fields.count("zoneId"))) return error(422, "invalid_fields");
+    const auto raw = [](const auto& text) { return text; };
+    const auto revision = array(values, raw);
+    if (!applying) {
+        return {200, object({{"expected", quote(revision)}, {"changes", array(entries, raw)},
+                             {"changed", boolean(changed)}, {"requiresPause", boolean(requiresPause)}})};
+    }
+    if (expected->second.text != revision) return error(409, "restore_changed");
+    if (!changed) return {200, R"({"stage":"unchanged"})"};
+    const auto result = scheduler.restoreConfiguration(std::move(candidate), requiresPause);
+    if (result.status == app::ConfigChange::AwaitingPause) return {202, R"({"stage":"pausing"})"};
+    return configResponse(result, 200, R"({"stage":"applied"})");
+}
+
 Response updateSettings(app::IrrigationScheduler& scheduler, SystemConfig config, const Fields& fields) {
     const auto sample = integer<DurationMs>(fields, "sampleIntervalMs");
     const auto refresh = integer<DurationMs>(fields, "dashboardRefreshMs");
@@ -352,8 +415,21 @@ std::string plants(const SystemConfig& config) {
     });
 }
 
+std::string_view irrigationCode(const Decision& decision) {
+    constexpr std::string_view readiness[]{"ready", "invalid_config", "unknown_zone", "missing_pump_calibration",
+        "no_enabled_plants", "missing_pump_limits", "missing_dose_limits", "incomplete_schedule",
+        "incomplete_smart_rule", "missing_representative_calibration", "dose_exceeds_limit",
+        "invalid_dose_duration", "invalid_source"};
+    constexpr std::string_view duration[]{"none", "invalid_target", "uncalibrated", "invalid_flow",
+        "invalid_limits", "too_short", "too_long", "overflow"};
+    if (decision.error == Rejection::NotReady) return name(decision.readiness, readiness);
+    if (decision.error == Rejection::Duration) return name(decision.durationError, duration);
+    return name(decision.error, rejections);
+}
+
 std::string renderZone(const SystemConfig& config, const IrrigationZone& zone,
-                       const Irrigation* engine, const CriticalState* today) {
+                       const Irrigation* engine, const CriticalState* today, const app::IrrigationScheduler& scheduler,
+                       std::string_view view, ClockSample now) {
     const auto* pump = findById(config.pumps, zone.pumpId);
     const auto plan = engine ? engine->activePlan() : std::nullopt;
     const auto pending = plan && plan->request.dose.zoneId == zone.id ? plan->request.dose.volumeMl : 0;
@@ -363,12 +439,52 @@ std::string renderZone(const SystemConfig& config, const IrrigationZone& zone,
                                         [&](const auto& item) { return item.zoneId == zone.id; });
         used = entry == today->usage.end() ? 0 : entry->usedMl;
     }
+    std::vector<VolumeMl> quick;
+    std::string blocked = "null";
+    if (view.empty()) {
+        const auto& irrigation = scheduler.irrigation();
+        MonotonicMs duration = 0;
+        for (const VolumeMl dose : {20u, 30u, 50u, 100u, 10u, 5u, 2u}) {
+            if (irrigation.previewManual({zone.id, dose}, duration)) quick.push_back(dose);
+            if (quick.size() == 4) break;
+        }
+        // 只用运行时长规则定位最小整数。最终仍经完整应用预校验。
+        if (quick.empty()) {
+            VolumeMl minimum = 1;
+            VolumeMl upper = zone.rule.singleLimitMl.value_or(0);
+            while (pump && minimum < upper) {
+                const auto middle = minimum + (upper - minimum) / 2;
+                if (calculateTargetDuration(middle, *pump).error == DurationError::TooShort) minimum = middle + 1;
+                else upper = middle;
+            }
+            const auto decision = irrigation.previewManual({zone.id, minimum}, duration);
+            if (decision) quick.push_back(minimum);
+            else blocked = quote(irrigationCode(decision));
+        }
+        std::sort(quick.begin(), quick.end());
+    }
+    std::string automatic = "null";
+    if (view == "automation") {
+        constexpr std::string_view states[]{"off", "unavailable", "paused", "fault", "time_unknown", "outside_window",
+            "incomplete", "busy", "cooling", "waiting_sample", "wet", "counting", "queued", "quota", "schedule",
+            "executing", "date_protected"};
+        const auto runtime = scheduler.automaticView(zone, now);
+        const auto& window = config.autoIrrigationWindow;
+        automatic = object({{"state", quote(name(runtime.state, states))}, {"lowReadings", number(runtime.lowReadings)},
+            {"candidate", boolean(runtime.candidate)}, {"coolingMs", number(runtime.coolingMs)},
+            {"nextMinuteOfDay", number(runtime.nextMinuteOfDay)}, {"sampleIntervalMs", number(config.sampleIntervalMs)},
+            {"utcOffsetMinutes", number(config.utcOffsetMinutes)}, {"windowEnabled", boolean(window.enabled)},
+            {"startMinute", number(window.startMinute)}, {"endMinute", number(window.endMinute)}});
+    }
     return object({{"id", number(zone.id)}, {"name", quote(zone.name)}, {"pumpId", number(zone.pumpId)},
                        {"pumpChannel", pump ? number(pump->channel) : "null"},
                        {"flowMlPerMin", pump ? number(pump->flowMlPerMin) : "null"},
                        {"singleLimitMl", number(zone.rule.singleLimitMl)}, {"dailyLimitMl", number(zone.rule.dailyLimitMl)},
                        {"autoMode", quote(name(zone.rule.mode, modes))}, {"rule", renderRule(zone.rule)},
                        {"representativeSensorId", number(zone.representativeSensorId)},
+                       {"quickDosesMl", array(quick, [](auto dose) { return number(dose); })},
+                       {"quickDoseBlocked", blocked},
+                       {"autoRuntime", automatic},
                        {"usedMl", number(used)}, {"reservedMl", engine ? number(pending) : "null"},
                        {"remainingMl", engine && zone.rule.dailyLimitMl ? number(engine->remaining(zone.id, *zone.rule.dailyLimitMl)) : "null"}});
 }
@@ -385,9 +501,19 @@ std::string receipt(RequestId id, RequestStage stage, IrrigationResult result, c
                    {"result", stage == RequestStage::Ended ? quote(name(result, results)) : "null"}});
 }
 
-Response requestManual(app::IrrigationService& irrigation, const Fields& fields, const CriticalState* persisted) {
+Response irrigationError(const Decision& decision);
+
+Response requestManual(const ApiContext& context, const Fields& fields, const CriticalState* persisted, bool retryOnly) {
     const auto id = integer<RequestId>(fields, "requestId", true);
     if (fields.size() != 3 || !id || !*id) return error(422, "invalid_request");
+    auto& irrigation = context.scheduler.irrigation();
+    const auto* engine = irrigation.coreStatus();
+    const bool known = engine && std::any_of(engine->state().manualReceipts.begin(), engine->state().manualReceipts.end(),
+                                            [id](const auto& item) { return item.requestId == *id; });
+    if (!known && (retryOnly || !context.requestTickets ||
+                   !context.requestTickets->consume(*id, context.clock.now().monotonicMs))) {
+        return error(409, "request_expired");
+    }
     Decision decision;
     if (const auto groupId = integer<EntityId>(fields, "groupId")) {
         std::vector<VolumeMl> doses;
@@ -408,6 +534,10 @@ Response requestManual(app::IrrigationService& irrigation, const Fields& fields,
         return {200, receipt(*id, *decision.previousStage,
                              decision.previousResult.value_or(IrrigationResult::Unknown), persisted)};
     }
+    return irrigationError(decision);
+}
+
+Response irrigationError(const Decision& decision) {
     switch (decision.error) {
         case Rejection::Busy:
         case Rejection::RequestConflict:
@@ -418,26 +548,18 @@ Response requestManual(app::IrrigationService& irrigation, const Fields& fields,
         case Rejection::OutputDisabled:
         case Rejection::InvalidTime:
             return error(503, name(decision.error, rejections));
-        case Rejection::NotReady:
-        case Rejection::Duration: {
-            constexpr std::string_view readiness[]{"ready", "invalid_config", "unknown_zone", "missing_pump_calibration",
-                "no_enabled_plants", "missing_pump_limits", "missing_dose_limits", "incomplete_schedule",
-                "incomplete_smart_rule", "missing_representative_calibration", "dose_exceeds_limit",
-                "invalid_dose_duration", "invalid_source"};
-            constexpr std::string_view duration[]{"none", "invalid_target", "uncalibrated", "invalid_flow",
-                "invalid_limits", "too_short", "too_long", "overflow"};
-            return error(422, decision.error == Rejection::NotReady ? name(decision.readiness, readiness) :
-                         name(decision.durationError, duration));
-        }
         default:
-            return error(422, name(decision.error, rejections));
+            return error(422, irrigationCode(decision));
     }
 }
 
-std::string irrigationStatus(const app::IrrigationService& service, const PumpView& pump) {
+std::string irrigationStatus(const app::IrrigationService& service, const PumpView& pump,
+                             const SystemConfig* config, ClockSample now) {
     constexpr std::string_view sources[]{"manual", "scheduled", "smart"};
     const auto* engine = service.coreStatus();
-    const auto plan = engine ? engine->activePlan() : std::nullopt;
+    const auto plan = engine ? engine->displayPlan() : std::nullopt;
+    const bool awaitingStopEvent = engine && engine->phase() == Phase::Running && pump.verifiedOff;
+    const auto timing = engine && !awaitingStopEvent ? engine->executionTiming(now.monotonicMs) : ExecutionTiming{};
     const auto progress = engine ? engine->groupProgress() : std::nullopt;
     std::string group = "null";
     if (progress) {
@@ -445,17 +567,32 @@ std::string irrigationStatus(const app::IrrigationService& service, const PumpVi
         const auto item = std::find_if(receipts.begin(), receipts.end(),
                                        [&](const auto& entry) { return entry.requestId == progress->first; });
         if (item != receipts.end()) {
+            const auto* configured = config ? findById(config->groups, item->groupId) : nullptr;
             group = object({{"requestId", quote(number(item->requestId))}, {"groupId", number(item->groupId)},
+                            {"name", configured ? quote(configured->name) : "null"},
                             {"memberIndex", number(progress->second)}, {"memberCount", number(item->doses.size())},
+                            {"completedCount", number(progress->second)},
+                            {"ending", item->stage == RequestStage::Ended ?
+                                quote(name(item->result, results)) : "null"},
+                            {"orderedDosesMl", array(item->doses, [](const auto& dose) { return number(dose.volumeMl); })},
                             {"zoneIds", array(item->doses, [](const auto& dose) { return number(dose.zoneId); })}});
         }
     }
+    const auto* zone = config && plan ? findById(config->zones, plan->request.dose.zoneId) : nullptr;
+    const auto* configuredPump = config && plan ? findById(config->pumps, plan->pumpId) : nullptr;
     const auto active = plan ? object({{"executionId", quote(number(plan->executionId))},
                                       {"zoneId", number(plan->request.dose.zoneId)},
+                                      {"zoneName", zone ? quote(zone->name) : "null"},
+                                      {"pumpId", number(plan->pumpId)},
+                                      {"pumpName", configuredPump ? quote(configuredPump->name) : "null"},
+                                      {"channel", number(plan->channel)},
                                       {"targetVolumeMl", number(plan->request.dose.volumeMl)},
-                                      {"source", quote(name(plan->request.source, sources))},
-                                      {"estimatedVolumeMl", number(pump.estimatedVolumeMl)},
-                                      {"remainingMs", number(pump.remainingMs)}}) : "null";
+                                      {"source", quote(progress ? "group" : name(plan->request.source, sources))},
+                                      {"plannedDurationMs", number(plan->plannedMs)},
+                                      {"elapsedMs", number(timing.elapsedMs)},
+                                      {"plannedProgressMs", number(timing.plannedProgressMs)},
+                                      {"estimatedVolumeMl", number(timing.estimatedVolumeMl)},
+                                      {"remainingMs", number(timing.remainingMs)}}) : "null";
     return object({{"phase", engine ? quote(name(engine->phase(), phases)) : "null"}, {"active", active},
                    {"automaticPaused", boolean(service.automaticPaused())}, {"fault", quote(name(service.fault(), faults))},
                    {"stateReliable", boolean(engine && engine->stateReliable())},
@@ -494,34 +631,25 @@ std::string historyRow(std::string_view row) {
 }
 
 
-Response estimate(const SystemConfig& config, const Fields& fields) {
-    std::vector<ZoneDose> doses;
-    if (const auto groupId = integer<EntityId>(fields, "groupId")) {
-        const auto* group = findById(config.groups, *groupId);
-        const auto& amounts = list(required(fields, "orderedDosesMl"), CriticalState::maxTrackedZones);
-        if (!group || group->zoneIds.size() != amounts.size()) return error(422, "invalid_request");
-        for (std::size_t i = 0; i < amounts.size(); ++i) {
-            doses.push_back({group->zoneIds[i], numeric<VolumeMl>(amounts[i])});
-        }
-    } else {
-        doses.push_back({numeric<EntityId>(required(fields, "zoneId")), numeric<VolumeMl>(required(fields, "targetVolumeMl"))});
-    }
-    std::uint64_t volume = 0;
+Response estimate(app::IrrigationService& irrigation, const Fields& fields) {
+    if (fields.size() != 2) return error(422, "invalid_request");
     MonotonicMs time = 0;
-    for (const auto& dose : doses) {
-        const auto* zone = findById(config.zones, dose.zoneId);
-        const auto* pump = zone ? findById(config.pumps, zone->pumpId) : nullptr;
-        if (!pump || !zone->rule.singleLimitMl) return error(422, "not_ready");
-        if (dose.volumeMl > *zone->rule.singleLimitMl) return error(422, "single_limit");
-        const auto duration = calculateTargetDuration(dose.volumeMl, *pump);
-        if (!duration.durationMs) {
-            return error(422, duration.error == DurationError::TooShort ? "too_short" :
-                              duration.error == DurationError::TooLong ? "too_long" : "duration");
+    std::uint64_t volume = 0;
+    Decision decision;
+    if (const auto group = integer<EntityId>(fields, "groupId")) {
+        std::vector<VolumeMl> doses;
+        for (const auto& entry : list(required(fields, "orderedDosesMl"), CriticalState::maxTrackedZones)) {
+            doses.push_back(numeric<VolumeMl>(entry));
+            volume += doses.back();
         }
-        time += *duration.durationMs;
-        volume += dose.volumeMl;
+        decision = irrigation.previewGroup(*group, doses, time);
+    } else {
+        const auto id = numeric<EntityId>(required(fields, "zoneId"));
+        volume = numeric<VolumeMl>(required(fields, "targetVolumeMl"));
+        decision = irrigation.previewManual({id, static_cast<VolumeMl>(volume)}, time);
     }
-    return {200, object({{"targetVolumeMl", number(volume)}, {"plannedDurationMs", number(time)}})};
+    return decision ? Response{200, object({{"targetVolumeMl", number(volume)}, {"plannedDurationMs", number(time)}})} :
+                      irrigationError(decision);
 }
 
 Response calibration(const Fields& fields, std::string_view kind) {
@@ -548,14 +676,16 @@ Response sensorSample(const app::MonitoringService& monitoring, EntityId id) {
         const bool eligible = soil.raw && (soil.status == ReadingStatus::Valid ||
             soil.status == ReadingStatus::Uncalibrated || soil.status == ReadingStatus::OutOfRange);
         return {200, object({{"sampledAtMs", number(sample.sampledAtMs)}, {"status", quote(name(soil.status, readings))},
+                             {"sampledAtUtcSeconds", number(sample.sampledAtUtcSeconds)},
                              {"rawAdcCounts", number(soil.raw)}, {"captureEligible", boolean(eligible)}})};
     }
     return {200, object({{"sampledAtMs", "null"}, {"status", quote("missing")},
+                         {"sampledAtUtcSeconds", "null"},
                          {"rawAdcCounts", "null"}, {"captureEligible", "false"}})};
 }
 
 std::optional<Response> configRoute(std::string_view path, const Request& request, app::IrrigationScheduler& scheduler,
-                                    const Irrigation* engine, const CriticalState* today) {
+                                    const Irrigation* engine, const CriticalState* today, std::string_view view, ClockSample now) {
     const auto slash = path.find('/', 1);
     const auto base = path.substr(0, slash);
     if (base != "/plants" && base != "/zones" && base != "/sensors" && base != "/pumps" && base != "/groups") return {};
@@ -591,7 +721,7 @@ std::optional<Response> configRoute(std::string_view path, const Request& reques
         if (base == "/pumps") return render(config.pumps, renderPump);
         if (base == "/groups") return render(config.groups, renderGroup);
         return render(config.zones, [&](const auto& zone) {
-            return suffix == "/rule" ? renderRule(zone.rule) : renderZone(config, zone, engine, today);
+            return suffix == "/rule" ? renderRule(zone.rule) : renderZone(config, zone, engine, today, scheduler, view, now);
         });
     }
     if (request.method != "POST" && request.method != "PUT" && request.method != "DELETE") {
@@ -620,6 +750,34 @@ std::optional<Response> configRoute(std::string_view path, const Request& reques
 
 }  // namespace
 
+void RequestTickets::expire(core::MonotonicMs now) {
+    for (auto& ticket : tickets_) {
+        if (now < lastNow_ || now < ticket.issued || now - ticket.issued >= 15'000) ticket = {};
+    }
+    lastNow_ = now;
+}
+
+std::optional<core::RequestId> RequestTickets::issue(core::MonotonicMs now) {
+    expire(now);
+    const auto slot = std::find_if(tickets_.begin(), tickets_.end(), [](const auto& ticket) { return !ticket.id; });
+    if (slot == tickets_.end()) return {};
+    const auto id = seed_();
+    if (!id || std::any_of(tickets_.begin(), tickets_.end(), [id](const auto& ticket) { return ticket.id == id; })) return {};
+    *slot = {id, now};
+    return id;
+}
+
+bool RequestTickets::consume(core::RequestId id, core::MonotonicMs now) {
+    expire(now);
+    for (auto& ticket : tickets_) {
+        if (ticket.id && ticket.id == id) {
+            ticket = {};
+            return true;
+        }
+    }
+    return false;
+}
+
 Response handleApi(const Request& request, const ApiContext& context) try {
     if (request.target.compare(0, 8, "/api/v1/") != 0) return error(404, "not_found");
     auto& scheduler_ = context.scheduler;
@@ -634,8 +792,10 @@ Response handleApi(const Request& request, const ApiContext& context) try {
     const auto now = context.clock.now();
     const auto local = config && now.utc ? localTime(*now.utc, config->config.utcOffsetMinutes) : std::nullopt;
     const auto* today = persisted && local && persisted->date && persisted->date->day == local->day ? persisted : nullptr;
-    if (query.empty()) {
-        if (const auto response = configRoute(path, request, scheduler_, engine, today)) return *response;
+    if (query.empty() || (request.method == "GET" && path == "/zones" &&
+                          (query == "view=summary" || query == "view=automation"))) {
+        if (const auto response = configRoute(path, request, scheduler_, engine, today,
+                                              query.empty() ? ""sv : query.substr(5), now)) return *response;
     }
 
     if (request.method == "GET") {
@@ -647,6 +807,7 @@ Response handleApi(const Request& request, const ApiContext& context) try {
             const bool anyAuto = config && std::any_of(config->config.zones.begin(), config->config.zones.end(),
                 [](const auto& zone) { return zone.rule.mode != AutoMode::Off; });
             return {200, object({{"mode", quote(context.status.mode)}, {"bootStatus", quote(name(irrigation.bootStatus(), boots))},
+                                 {"monotonicMs", number(now.monotonicMs)},
                                  {"simulatorPid", number(context.status.pid)},
                                  {"networkState", quote(context.status.networkState)},
                                  {"stationIp", context.status.stationIp.empty() ? "null" : quote(context.status.stationIp)},
@@ -662,9 +823,20 @@ Response handleApi(const Request& request, const ApiContext& context) try {
         if (path == "/settings" && query.empty()) {
             return config ? Response{200, settings(config->config)} : error(503, "configuration_unavailable");
         }
-        if (path == "/capabilities" && query.empty()) return {200, object({{"soilChannels", array(context.channels.soilChannels, [](auto id) { return number(id); })},
-                              {"pumpChannels", array(context.channels.pumpChannels, [](auto id) { return number(id); })}})};
-        if (path == "/irrigation/status" && query.empty()) return {200, irrigationStatus(irrigation, context.pump)};
+        if (path == "/settings/defaults" && query.empty()) return {200, object({
+            {"settings", settings(SystemConfig{})}, {"consecutiveLowReadings", number(IrrigationRule{}.consecutiveLowReadings)}})};
+        if (path == "/capabilities" && query.empty()) {
+            const auto& board = context.hardware;
+            const auto numbers = [](const auto& items) { return array(items, [](auto id) { return number(id); }); };
+            const auto adc = board.soilAdcInputs ? object({{"voltsPerCount", number(board.soilVoltsPerCount)},
+                {"minRaw", number(board.soilMinRaw)}, {"maxRaw", number(board.soilMaxRaw)},
+                {"inputs", numbers(*board.soilAdcInputs)}}) : "null";
+            return {200, object({{"mode", quote(context.status.mode)}, {"soilChannels", numbers(context.channels.soilChannels)},
+                {"pumpChannels", numbers(context.channels.pumpChannels)}, {"soilAdc", adc},
+                {"pumpGpios", board.pumpGpios ? numbers(*board.pumpGpios) : "null"}})};
+        }
+        if (path == "/irrigation/status" && query.empty())
+            return {200, irrigationStatus(irrigation, context.pump, config ? &config->config : nullptr, now)};
         if (path == "/irrigation/requests" && query.substr(0, 10) == "requestId=") {
             const auto id = parseNumber<RequestId>(query.substr(10));
             if (!id || !*id) return error(422, "invalid_request");
@@ -714,19 +886,27 @@ Response handleApi(const Request& request, const ApiContext& context) try {
 
     const bool post = request.method == "POST" &&
         (path == "/irrigation/requests" || path == "/irrigation/stop" || path == "/irrigation/resume" ||
-         path == "/irrigation/unlock" || path == "/irrigation/preview" ||
-         path == "/sensors/calibration" || path == "/pumps/calibration");
-    const bool put = request.method == "PUT" && path == "/settings";
+         path == "/irrigation/unlock" || path == "/irrigation/preview" || path == "/irrigation/tickets" ||
+         path == "/sensors/calibration" || path == "/pumps/calibration" || path == "/settings/restore");
+    const bool put = request.method == "PUT" && (path == "/settings" || path == "/irrigation/requests");
     if ((!post && !put) || !query.empty()) return error(404, "not_found");
     const auto fields = parseBody(request.body);
     if (!fields) return error(400, "invalid_json");
     if (path == "/irrigation/preview") {
-        return config ? estimate(config->config, *fields) : error(503, "configuration_unavailable");
+        return config ? estimate(irrigation, *fields) : error(503, "configuration_unavailable");
     }
     if (path == "/sensors/calibration" || path == "/pumps/calibration") return calibration(*fields, path);
-    if (path == "/irrigation/requests") return requestManual(irrigation, *fields, persisted);
+    if (path == "/irrigation/requests") return requestManual(context, *fields, persisted, put);
+    if (path == "/irrigation/tickets") {
+        if (!fields->empty()) return error(422, "unexpected_fields");
+        const auto id = context.requestTickets ? context.requestTickets->issue(context.clock.now().monotonicMs) : std::nullopt;
+        return id ? Response{201, object({{"requestId", quote(number(*id))}})} : error(409, "ticket_unavailable");
+    }
     if (path == "/settings") {
         return config ? updateSettings(scheduler_, config->config, *fields) : error(503, "configuration_unavailable");
+    }
+    if (path == "/settings/restore") {
+        return config ? restoreSettings(scheduler_, config->config, *fields) : error(503, "configuration_unavailable");
     }
     if (!fields->empty()) return error(422, "unexpected_fields");
 

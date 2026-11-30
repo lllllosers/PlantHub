@@ -4,6 +4,19 @@
 
 namespace planthub::application {
 
+core::AutomaticView IrrigationScheduler::automaticView(const core::IrrigationZone& zone, core::ClockSample now) const {
+    using State = core::AutomaticState;
+    if (zone.rule.mode == core::AutoMode::Off) return {State::Off, {}};
+    const auto* engine = irrigation_.coreStatus();
+    const auto* config = configuration_.current();
+    if (!engine || !config) return {State::Unavailable, {}};
+    const auto* reading = zone.representativeSensorId ? monitoring_.freshSoil(*zone.representativeSensorId) : nullptr;
+    const auto view = engine->automaticView(config->config, zone, now, reading);
+    if (!irrigation_.outputAvailable() && view.state != State::Executing &&
+        view.state != State::Paused && view.state != State::Fault) return {State::Unavailable, {}};
+    return view;
+}
+
 IrrigationScheduler::IrrigationScheduler(core::ChannelCapabilities channels, const Clock& clock, SensorSource& sensors,
                                          PumpController& pump, ConfigStore& configStore, RuntimeStateStore& runtimeStore,
                                          HistorySink& history)
@@ -51,6 +64,24 @@ ConfigResult IrrigationScheduler::replaceConfiguration(core::SystemConfig next) 
         irrigation_.engine_->resetAutomatic();
         monitoring_.reset(clock_.now().monotonicMs);
     }
+    return result;
+}
+
+ConfigResult IrrigationScheduler::restoreConfiguration(core::SystemConfig next, bool requiresPause) {
+    irrigation_.refresh(clock_.now());
+    if (irrigation_.runtimeSaveFailed()) return {ConfigChange::SaveFailed};
+    if (irrigation_.bootStatus() != BootStatus::Ready) return {ConfigChange::Unavailable};
+    if (!irrigation_.canConfigure()) return {ConfigChange::Busy};
+    const auto validation = core::validateConfig(next, channels_);
+    if (validation.error != core::ConfigError::None) return {ConfigChange::Invalid, validation};
+    if (requiresPause && !irrigation_.engine_->state().autoPaused) {
+        // 两步都由同一服务循环执行。下次恢复配置前仍须重新确认空闲及可靠保存。
+        irrigation_.restorePauseAt_ = clock_.now().monotonicMs;
+        irrigation_.stopAll();
+        return {ConfigChange::AwaitingPause};
+    }
+    const auto result = replaceConfiguration(std::move(next));
+    if (requiresPause && result.status == ConfigChange::Applied) irrigation_.restorePauseAt_.reset();
     return result;
 }
 

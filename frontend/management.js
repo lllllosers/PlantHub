@@ -5,19 +5,19 @@ const escape = value => String(value ?? '').replace(/[&<>"']/g, ch =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
 const value = input => input === '' || input == null ? null : Number(input);
 const named = (entries, id) => entries.find(item => item.id === id)?.name ?? '未关联';
-const option = (id, name, selected) =>
-  `<option value="${escape(id)}"${id === selected ? ' selected' : ''}>${escape(name)}</option>`;
+const option = (id, name, selected, disabled = false) =>
+  `<option value="${escape(id)}"${id === selected ? ' selected' : ''}${disabled ? ' disabled' : ''}>${escape(name)}</option>`;
 const rows = (entries, selected, empty = '未关联') =>
   (empty ? option('', empty, selected == null ? '' : selected) : '') + entries.map(
-    item => option(item.id, item.name, selected)).join('');
+    item => option(item.id, item.name, selected, item.disabled)).join('');
 const navButton = (action, text, secondary = true) =>
-  `<button type="button" data-edit="${action}"${secondary ? ' class="secondary"' : ''}>${text}</button>`;
+  `<button type="button" data-edit="${action}"${secondary ?
+    ` class="${action.startsWith('delete:') ? 'secondary destructive' : 'secondary'}"` : ''}>${text}</button>`;
 const input = (name, title, data, attrs = '') =>
   `<label>${title}<input name="${name}" value="${escape(data)}" ${attrs}></label>`;
 const choice = (name, title, items) => `<label>${title}<select name="${name}">${items}</select></label>`;
 const check = (name, title, checked) =>
   `<label class="check"><input type="checkbox" name="${name}"${checked ? ' checked' : ''}>${title}</label>`;
-const channels = (entries, selected) => rows(entries.map(id => ({ id, name: '通道 ' + id })), selected, '选择通道');
 const feedback = (el, text, tone = 'ok') => {
   el.hidden = !text;
   el.textContent = text;
@@ -29,6 +29,7 @@ const description = $('.description', modal);
 const fields = $('.editor-fields', modal);
 const save = $('.editor-save', modal);
 let modalVersion = 0;
+let restoreVersion = 0;
 
 $('.editor-close', modal).addEventListener('click', () => modal.close());
 modal.addEventListener('close', () => { modalVersion++; });
@@ -39,6 +40,88 @@ export function minuteToText(minute) {
 export function timeToMinute(text) {
   const [hour, minute] = text.split(':').map(Number);
   return hour * 60 + minute;
+}
+
+const restoreLabels = {
+  sampleIntervalMs: ['传感器采集间隔', v => v / 1000 + ' 秒'],
+  dashboardRefreshMs: ['首页刷新间隔', v => v / 1000 + ' 秒'],
+  historySampleIntervalMs: ['监测历史保存间隔', v => v / 1000 + ' 秒'],
+  utcOffsetMinutes: ['固定时区偏移', v => 'UTC' + (v < 0 ? '−' : '+') + minuteToText(Math.abs(v))],
+  autoWindowEnabled: ['限制自动时段', v => v ? '启用' : '关闭'],
+  autoStartMinute: ['自动开始时间', minuteToText],
+  autoEndMinute: ['自动结束时间', minuteToText],
+  consecutiveLowReadings: ['连续低湿采样次数', v => v + ' 次'],
+};
+
+export function restoreButton(target, current, defaults) {
+  const field = restoreLabels[target];
+  const hasDefault = field && defaults != null;
+  return `<div class="restore-tools">${hasDefault ?
+    `<small class="muted">系统默认 ${escape(field[1](defaults))}</small>` : ''}
+    <button type="button" class="restore-link" data-restore="${target}"${current === defaults ? ' disabled' : ''}>
+    ${field ? '恢复默认' : '恢复本类默认值'}</button></div>`;
+}
+
+export async function confirmDefaults(actions, intent, onApplied) {
+  if (actions.live && !actions.live()) throw new Error('connection_lost');
+  const dialog = $('#restore-default');
+  if (dialog.open) return;
+  const version = ++restoreVersion;
+  const preview = await api('/settings/restore', 'POST', intent);
+  if (version !== restoreVersion) return;
+  if (!preview.changed) {
+    await onApplied(preview, false);
+    return;
+  }
+  const submit = $('.restore-apply', dialog);
+  const cancel = $('.restore-cancel', dialog);
+  const output = $('.restore-feedback', dialog);
+  $('.restore-changes', dialog).innerHTML = '<div class="restore-row"><b>参数</b><b>当前保存值</b><b>恢复后</b></div>' +
+    preview.changes.map(change => {
+      const [title, format] = restoreLabels[change.field];
+      return `<div class="restore-row"><span>${title}</span><span>${escape(format(change.current))}</span>
+        <span>${escape(format(change.defaultValue))}</span></div>`;
+    }).join('');
+  $('.restore-impact', dialog).textContent = '只恢复上表参数。其他已保存配置及历史会保留。' +
+    (preview.requiresPause ? '设备会先保存自动暂停状态，恢复后保持暂停。' : '');
+  feedback(output, '');
+  submit.disabled = false;
+  cancel.disabled = false;
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (cancel.disabled) event.preventDefault(); };
+  submit.onclick = async () => {
+    if (actions.live && !actions.live()) {
+      feedback(output, '设备状态尚未同步，请恢复连接后再试。', 'warn');
+      return;
+    }
+    submit.disabled = true;
+    cancel.disabled = true;
+    try {
+      const request = { ...intent, expected: preview.expected };
+      let result = await api('/settings/restore', 'POST', request);
+      if (result.stage === 'pausing') {
+        feedback(output, '正在保存自动暂停状态…');
+        const timeout = performance.now() + 12000;
+        while (performance.now() < timeout) {
+          await new Promise(resolve => setTimeout(resolve, 600));
+          const state = await api('/irrigation/status');
+          if (state.runtimeSaveFailed) throw new Error('save_failed');
+          if (!state.automaticPaused || !state.stateReliable || state.phase !== 'idle') continue;
+          result = await api('/settings/restore', 'POST', request);
+          break;
+        }
+      }
+      if (!['applied', 'unchanged'].includes(result.stage)) throw new Error('restore_unconfirmed');
+      await onApplied(preview, result.stage === 'applied');
+      dialog.close();
+    } catch (error) {
+      feedback(output, actions.explain(error), 'error');
+      cancel.disabled = false;
+    } finally {
+      actions.sync?.();
+    }
+  };
+  dialog.showModal();
 }
 
 function showModal(actions, title, help, content, submit, label = '保存') {
@@ -53,6 +136,10 @@ function showModal(actions, title, help, content, submit, label = '保存') {
   save.disabled = false;
   form.onsubmit = async event => {
     event.preventDefault();
+    if (actions.live && !actions.live()) {
+      feedback(output, '设备状态尚未同步，请恢复连接后再试。', 'warn');
+      return;
+    }
     save.disabled = true;
     try {
       await submit(new FormData(form));
@@ -62,6 +149,7 @@ function showModal(actions, title, help, content, submit, label = '保存') {
       feedback(output, actions.explain(error), 'error');
     } finally {
       save.disabled = false;
+      actions.sync?.();
     }
   };
   modal.showModal();
@@ -77,48 +165,128 @@ function write(endpoint, item, data) {
 }
 
 function plantEditor(actions, data, plant) {
+  const probes = data.sensors.map(sensor => {
+    const owner = data.plants.find(item => item.id !== plant.id && item.soilSensorId === sensor.id);
+    return owner ? { ...sensor, name: sensor.name + '（' + owner.name + '已使用）', disabled: true } : sensor;
+  });
   showModal(actions, plant.id ? '编辑植物' : '添加植物',
     '停用植物会影响自动规则。多盆共用水路时，停用一盆植物无法单独关闭它的水路。',
     input('name', '植物名称', plant.name, 'required maxlength="85"') +
     check('enabled', '启用这盆植物', plant.enabled ?? true) +
-    choice('soilSensorId', '土壤探头', rows(data.sensors, plant.soilSensorId)) +
+    choice('soilSensorId', '土壤探头', rows(probes, plant.soilSensorId)) +
     choice('zoneId', '灌溉分区', rows(data.zones, plant.zoneId)),
     data => write('/plants', plant, { name: data.get('name'), enabled: data.has('enabled'),
       soilSensorId: value(data.get('soilSensorId')), zoneId: value(data.get('zoneId')) }));
 }
 
+function soilChannel(capabilities, channel) {
+  if (channel == null) return '未配置通道';
+  const input = capabilities.soilAdc?.inputs[channel - 1];
+  return '通道 ' + channel + (input == null ? '' :
+    capabilities.mode === 'simulation' ? ' · 模拟 A' + input : ' · ADS1115 A' + input);
+}
+
+function pumpChannel(capabilities, channel) {
+  if (channel == null) return '未配置通道';
+  const gpio = capabilities.pumpGpios?.[channel - 1];
+  return '通道 ' + channel + (gpio == null ? '' : ' · GPIO ' + gpio);
+}
+
+function adcVoltage(raw, scale) {
+  return raw == null || !scale ? '—' : (raw * scale.voltsPerCount).toFixed(6) + ' V';
+}
+
+function sampleTime(sample) {
+  if (sample?.sampledAtUtcSeconds == null) return sample?.sampledAtMs == null ? '暂无采样' : '采样时间暂不可用';
+  return new Date(sample.sampledAtUtcSeconds * 1000).toLocaleString('zh-CN', { hour12: false });
+}
+
 function sensorEditor(actions, data, sensor, calibrating) {
-  const calibration = calibrating ? `<p class="description" id="sample-feedback">等待当前原始读数…</p>
-    <div class="grid"><div>${input('dryRaw', '干燥参考值（ADC）', sensor.dryRaw, 'type="number" required')}
-    <button type="button" class="secondary capture" data-point="dryRaw">采集干点</button></div>
-    <div>${input('wetRaw', '湿润参考值（ADC）', sensor.wetRaw, 'type="number" required')}
-    <button type="button" class="secondary capture" data-point="wetRaw">采集湿点</button></div></div>
-    <button type="button" class="secondary" id="soil-preview">计算换算预览</button>` : '';
+  const scale = data.capabilities.soilAdc;
+  const point = (name, title, raw) => '<fieldset class="calibration-point"><legend>' + title + '</legend>' +
+    input(name + 'Raw', 'ADC 原始值', raw, 'inputmode="numeric"') +
+    input(name + 'Volts', '电压（V）', raw == null || !scale ? '' : (raw * scale.voltsPerCount).toFixed(6), 'inputmode="decimal"') +
+    '<p class="feedback point-feedback" role="status" hidden></p>' +
+    '<button type="button" class="secondary capture" data-point="' + name + '">采集' + title + '</button></fieldset>';
+  const calibration = calibrating ? '<p class="description" id="sample-feedback">等待当前原始读数…</p>' +
+    '<div class="grid">' + point('dry', '干点', sensor.dryRaw) + point('wet', '湿点', sensor.wetRaw) + '</div>' +
+    '<button type="button" class="secondary" id="soil-preview">查看湿度换算</button>' : '';
+  const validateRaw = raw => {
+    const text = raw.trim();
+    if (!text) throw new Error('soil_point_required');
+    if (!/^-?\d+$/.test(text)) throw new Error('soil_adc_integer');
+    const count = Number(text);
+    if (!scale || !Number.isSafeInteger(count) || count < scale.minRaw || count > scale.maxRaw) {
+      throw new Error('soil_adc_range');
+    }
+    return count;
+  };
+  const references = values => {
+    const dryRaw = validateRaw(values.get('dryRaw'));
+    const wetRaw = validateRaw(values.get('wetRaw'));
+    if (dryRaw === wetRaw) throw new Error('invalid_soil_calibration');
+    return { dryRaw, wetRaw };
+  };
   showModal(actions, calibrating ? '干湿两点标定' : sensor.id ? '编辑土壤探头' : '添加土壤探头',
-    calibrating ? '待读数稳定后分别采集干点和湿点，也可以手动填写。结果是土壤相对湿度指数。' :
-      '选择一个可用通道。新探头可以先保存，再完成湿度标定。',
+    calibrating ? '读数稳定后采集干点和湿点，也可填写 ADC 原始值或电压。换算结果是土壤相对湿度指数。' :
+      '选好通道并保存，再采集干点和湿点。',
     input('name', '探头名称', sensor.name, 'required maxlength="85"') +
-      `<label>采集通道<select name="channel" required>${channels(data.capabilities.soilChannels, sensor.channel)}</select></label>` + calibration,
+      choice('channel', '采集通道', rows(data.capabilities.soilChannels.map(id => ({
+        id, name: soilChannel(data.capabilities, id),
+      })), sensor.channel, '选择通道')) + calibration,
     values => write('/sensors', sensor, {
       name: values.get('name'), channel: value(values.get('channel')),
-      dryRaw: calibrating ? value(values.get('dryRaw')) : sensor.dryRaw ?? null,
-      wetRaw: calibrating ? value(values.get('wetRaw')) : sensor.wetRaw ?? null,
+      ...(calibrating ? references(values) : { dryRaw: sensor.dryRaw ?? null, wetRaw: sensor.wetRaw ?? null }),
     }));
   if (!calibrating) return;
+  for (const name of ['dry', 'wet']) {
+    const raw = form.elements[name + 'Raw'];
+    const volts = form.elements[name + 'Volts'];
+    const message = $('.point-feedback', raw.closest('fieldset'));
+    const fromAdc = () => {
+      try {
+        volts.value = raw.value.trim() ? (validateRaw(raw.value) * scale.voltsPerCount).toFixed(6) : '';
+        feedback(message, '');
+      } catch (error) {
+        volts.value = '';
+        feedback(message, actions.explain(error), 'error');
+      }
+    };
+    raw.addEventListener('input', fromAdc);
+    volts.addEventListener('input', () => {
+      raw.value = '';
+      feedback(message, '');
+      const text = volts.value.trim();
+      if (!text) return;
+      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text) || !Number.isFinite(Number(text))) {
+        feedback(message, actions.explain(new Error('soil_voltage_number')), 'error');
+        return;
+      }
+      const number = Number(text);
+      if (!scale || number < scale.minRaw * scale.voltsPerCount || number > scale.maxRaw * scale.voltsPerCount) {
+        feedback(message, actions.explain(new Error('soil_voltage_range')), 'error');
+        return;
+      }
+      raw.value = Math.round(number / scale.voltsPerCount);
+    });
+    volts.addEventListener('blur', () => { if (raw.value) fromAdc(); });
+  }
+
   const version = modalVersion;
   const update = async () => {
     const sample = await api('/sensors/' + sensor.id + '/sample');
     if (version === modalVersion) {
-      $('#sample-feedback').textContent = '原始读数 ' + (sample.rawAdcCounts ?? '—') + ' ADC · ' +
-        actions.reading(sample.status) + (sample.captureEligible ? ' · 可以采集原始值' : '');
+      $('#sample-feedback').textContent = (sample.rawAdcCounts ?? '—') + ' ADC · ' +
+        adcVoltage(sample.rawAdcCounts, scale) + ' · ' + actions.reading(sample.status) + ' · ' + sampleTime(sample) +
+        (sample.captureEligible ? ' · 可采集' : ' · 当前不可采集');
     }
     return sample;
   };
   const output = $('.editor-feedback', modal);
-  update().catch(error => feedback(output, actions.explain(error), 'error'));
+  update().catch(error => { if (version === modalVersion) feedback(output, actions.explain(error), 'error'); });
   form.querySelectorAll('.capture').forEach(button => button.addEventListener('click', async () => {
     if (Number(form.elements.channel.value) !== sensor.channel || !sensor.channel) {
-      feedback(output, '请先保存已选通道，再采集参考值。', 'warn');
+      feedback(output, '请先保存所选通道，再采集参考值。', 'warn');
       return;
     }
     button.disabled = true;
@@ -127,31 +295,40 @@ function sensorEditor(actions, data, sensor, calibrating) {
       feedback(output, '等待下一次有效采样…');
       const deadline = performance.now() + 12000;
       while (version === modalVersion && performance.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 300));
+        await new Promise(resolve => setTimeout(resolve, 500));
         if (version !== modalVersion) return;
         const current = await update();
-        if (current.captureEligible && (baseline.sampledAtMs == null || current.sampledAtMs > baseline.sampledAtMs)) {
-          form.elements[button.dataset.point].value = current.rawAdcCounts;
+        if (current.captureEligible && current.sampledAtMs != null &&
+            (baseline.sampledAtMs == null || current.sampledAtMs > baseline.sampledAtMs)) {
+          const field = form.elements[button.dataset.point + 'Raw'];
+          field.value = current.rawAdcCounts;
+          field.dispatchEvent(new Event('input'));
           feedback(output, '已采集新读数。');
           return;
         }
       }
-      if (version === modalVersion) feedback(output, '尚未收到有效新读数。可等待采样、调整采集间隔或手动填写。', 'warn');
+      if (version === modalVersion) feedback(output, '尚未收到有效的新读数。可等下一次采样或手动填写。', 'warn');
     } catch (error) {
       if (version === modalVersion) feedback(output, actions.explain(error), 'error');
     } finally { button.disabled = false; }
   }));
   $('#soil-preview').addEventListener('click', async () => {
     try {
-      const sample = await update();
-      if (!sample.captureEligible || !form.elements.dryRaw.value || !form.elements.wetRaw.value) {
-        feedback(output, '预览需要可用的原始读数及两个参考值。', 'warn');
+      if (Number(form.elements.channel.value) !== sensor.channel) {
+        feedback(output, '请先保存所选通道，再用当前读数预览。', 'warn');
         return;
       }
-      const result = await api('/sensors/calibration', 'POST', { rawAdcCounts: sample.rawAdcCounts,
-        dryRaw: Number(form.elements.dryRaw.value), wetRaw: Number(form.elements.wetRaw.value) });
-      if (version === modalVersion) feedback(output, '土壤相对湿度 ' + Number(result.relativeMoisturePercent.toFixed(1)) +
-        '% · ' + actions.reading(result.status));
+      const points = references(new FormData(form));
+      const sample = await update();
+      if (!sample.captureEligible) {
+        feedback(output, '需要有效的原始读数才能预览湿度。', 'warn');
+        return;
+      }
+      const result = await api('/sensors/calibration', 'POST', { rawAdcCounts: sample.rawAdcCounts, ...points });
+      if (version === modalVersion && result.relativeMoisturePercent != null) {
+        feedback(output, '土壤相对湿度指数 ' + Number(result.relativeMoisturePercent.toFixed(1)) +
+          '% · ' + actions.reading(result.status));
+      }
     } catch (error) {
       if (version === modalVersion) feedback(output, actions.explain(error), 'error');
     }
@@ -159,9 +336,13 @@ function sensorEditor(actions, data, sensor, calibrating) {
 }
 
 function pumpEditor(actions, data, pump) {
-  showModal(actions, pump.id ? '编辑或标定水泵' : '添加水泵', '可输入量杯收集量和标定时长计算流量。模拟模式下，这些参数仅用于虚拟水泵。',
+  showModal(actions, pump.id ? '编辑或标定水泵' : '添加水泵',
+    '可直接填入已知流量，或用收集量和运行时长计算。' +
+    (data.capabilities.mode === 'simulation' ? '这些参数用于模拟水泵。' : ''),
     input('name', '水泵名称', pump.name, 'required maxlength="85"') +
-    `<label>水泵通道<select name="channel" required>${channels(data.capabilities.pumpChannels, pump.channel)}</select></label>` +
+    choice('channel', '水泵通道', rows(data.capabilities.pumpChannels.map(id => ({
+      id, name: pumpChannel(data.capabilities, id),
+    })), pump.channel, '选择通道')) +
     '<div class="grid">' +
     input('collected', '标定收集量 (mL)', '', 'type="number" min=".01" step="any"') +
     input('calibration', '标定时长 (秒)', '', 'type="number" min=".001" step="any"') + '</div>' +
@@ -171,13 +352,26 @@ function pumpEditor(actions, data, pump) {
     input('minDuration', '最短有效运行 (秒)', pump.minDurationMs == null ? '' : pump.minDurationMs / 1000,
       'type="number" min=".001" step=".001"') +
     input('maxDuration', '最长允许运行 (秒)', pump.maxDurationMs == null ? '' : pump.maxDurationMs / 1000,
-      'type="number" min=".001" step=".001"') + '</div>',
+      'type="number" min=".001" step=".001"') + '</div>' +
+    '<p class="description">最短时间是水泵能有效启动并适合供水控制的时间，剂量太小可能达不到。最长时间用于限制一次连续供水。已有实测参数可继续使用。</p>' +
+    '<p class="metric" id="pump-estimates" aria-live="polite"></p>',
     fields => write('/pumps', pump, {
       name: fields.get('name'), channel: value(fields.get('channel')), flowMlPerMin: value(fields.get('flowMlPerMin')),
       minDurationMs: fields.get('minDuration') ? Math.round(Number(fields.get('minDuration')) * 1000) : null,
       maxDurationMs: fields.get('maxDuration') ? Math.round(Number(fields.get('maxDuration')) * 1000) : null,
     }));
   const version = modalVersion;
+  const update = () => {
+    const flow = value(form.elements.flowMlPerMin.value);
+    const bounds = ['minDuration', 'maxDuration'].map(key => value(form.elements[key].value));
+    $('#pump-estimates').textContent = flow > 0 && Number.isFinite(flow)
+      ? quantity(flow, ' mL/min') + ' · ' + quantity(flow / 60, ' mL/s') +
+        ' · 最短估算 ' + quantity(bounds[0] > 0 ? flow * bounds[0] / 60 : null, ' mL') +
+        ' · 最长估算 ' + quantity(bounds[1] > 0 ? flow * bounds[1] / 60 : null, ' mL')
+      : '填写流量后显示估算供水量。';
+  };
+  for (const key of ['flowMlPerMin', 'minDuration', 'maxDuration']) form.elements[key].addEventListener('input', update);
+  update();
   $('#pump-preview').addEventListener('click', async () => {
     try {
       const result = await api('/pumps/calibration', 'POST', {
@@ -185,6 +379,7 @@ function pumpEditor(actions, data, pump) {
       });
       if (version !== modalVersion) return;
       form.elements.flowMlPerMin.value = result.flowMlPerMin;
+      update();
       feedback($('.editor-feedback', modal), '已计算，保存后生效。');
     } catch (error) {
       if (version === modalVersion) feedback($('.editor-feedback', modal), actions.explain(error), 'error');
@@ -198,10 +393,10 @@ function zoneEditor(actions, data, zone) {
   const representatives = data.sensors.filter(sensor => data.plants.some(plant =>
     plant.enabled && plant.zoneId === zone.id && plant.soilSensorId === sensor.id));
   showModal(actions, zone.id ? '编辑分区和规则' : '添加分区',
-    '先关联水泵和限额。智能模式的代表性探头须来自本分区已启用的植物。',
+    '先关联水泵和限额。用于判断是否需要浇水的探头须来自本分区已启用的植物。',
     input('name', '分区名称', zone.name, 'required maxlength="85"') +
     `<label>水泵<select name="pumpId" required>${rows(data.pumps, zone.pumpId, '选择水泵')}</select></label>` +
-    choice('representativeSensorId', '代表性土壤探头', rows(representatives, zone.representativeSensorId)) +
+    choice('representativeSensorId', '用于判断是否需要浇水的探头', rows(representatives, zone.representativeSensorId)) +
     '<div class="grid">' + input('singleLimitMl', '单次上限 (mL)', rule.singleLimitMl, 'type="number" min="1"') +
     input('dailyLimitMl', '每日上限 (mL)', rule.dailyLimitMl, 'type="number" min="1"') + '</div>' +
     choice('autoMode', '自动灌溉模式', Object.entries(autoModes).map(([key, title]) =>
@@ -210,7 +405,9 @@ function zoneEditor(actions, data, zone) {
     '<button type="button" class="secondary" id="add-schedule">添加时刻</button></section>' +
     '<section id="smart-fields"><h3>智能触发</h3><div class="grid">' +
     input('lowMoisturePercent', '低湿度阈值 (%)', rule.lowMoisturePercent, 'type="number" min="0" max="100" step="any"') +
-    input('consecutiveLowReadings', '连续有效低湿度次数', rule.consecutiveLowReadings ?? 3, 'type="number" min="1" required') +
+    '<div>' + input('consecutiveLowReadings', '连续有效低湿度次数',
+      rule.consecutiveLowReadings ?? data.defaults.consecutiveLowReadings, 'type="number" min="1" required') +
+    (zone.id ? restoreButton('consecutiveLowReadings', rule.consecutiveLowReadings, data.defaults.consecutiveLowReadings) : '') + '</div>' +
     input('smartDoseMl', '每次灌溉剂量 (mL)', rule.smartDoseMl, 'type="number" min="1"') +
     input('cooldown', '冷却时间 (秒)', rule.cooldownMs == null ? '' : rule.cooldownMs / 1000,
       'type="number" min=".001" step=".001"') + '</div></section>',
@@ -219,12 +416,28 @@ function zoneEditor(actions, data, zone) {
       representativeSensorId: value(values.get('representativeSensorId')),
       rule: { autoMode: values.get('autoMode'), singleLimitMl: value(values.get('singleLimitMl')),
         dailyLimitMl: value(values.get('dailyLimitMl')), lowMoisturePercent: value(values.get('lowMoisturePercent')),
-        consecutiveLowReadings: Number(values.get('consecutiveLowReadings') || 3), smartDoseMl: value(values.get('smartDoseMl')),
+        consecutiveLowReadings: Number(values.get('consecutiveLowReadings')), smartDoseMl: value(values.get('smartDoseMl')),
         cooldownMs: values.get('cooldown') ? Math.round(Number(values.get('cooldown')) * 1000) : null,
         schedule: [...form.querySelectorAll('.schedule-row')].filter(row => !row.closest('[hidden]') ||
           $('.schedule-time', row).value).map(row => ({ minuteOfDay: timeToMinute($('.schedule-time', row).value),
             targetVolumeMl: value($('.schedule-dose', row).value) })) },
     }));
+  const restore = $('[data-restore]', form);
+  if (restore) restore.onclick = async () => {
+    const version = modalVersion;
+    try {
+      await confirmDefaults(actions, { target: restore.dataset.restore, zoneId: zone.id }, async (_, changed) => {
+        const updated = await api('/zones/' + zone.id + '/rule');
+        if (version !== modalVersion) return;
+        rule.consecutiveLowReadings = updated.consecutiveLowReadings;
+        form.elements.consecutiveLowReadings.value = updated.consecutiveLowReadings;
+        restore.disabled = updated.consecutiveLowReadings === data.defaults.consecutiveLowReadings;
+        if (changed) feedback($('.editor-feedback', modal), '已恢复连续低湿采样次数。');
+      });
+    } catch (error) {
+      if (version === modalVersion) feedback($('.editor-feedback', modal), actions.explain(error), 'error');
+    }
+  };
   const add = (item = {}) => {
     const row = document.createElement('div');
     row.className = 'schedule-row';
@@ -280,21 +493,125 @@ function groupEditor(actions, data, group) {
   update();
 }
 
-const card = (name, summary, buttons) => `<article class="card"><h3>${escape(name)}</h3>
-  <p class="description">${summary}</p><div class="actions">${buttons}</div></article>`;
+const quantity = (number, unit = '') => number == null || !Number.isFinite(Number(number)) ? '—' :
+  Number(Number(number).toFixed(3)) + unit;
+const statusBadge = (text, tone = 'neutral') => "<span class=\"badge\" data-tone=\"" + tone + "\">" + escape(text) + "</span>";
+const card = (name, state, summary, buttons) => "<article class=\"card business-card\"><div class=\"card-title\"><h3>" +
+  escape(name) + "</h3>" + state + "</div><div class=\"card-summary\">" + summary +
+  "</div><div class=\"actions\">" + buttons + "</div></article>";
 
-function plantReading(plant, monitoring, readingName) {
-  if (plant.soilSensorId == null) return '未绑定探头';
-  const sample = monitoring.soil.find(row => row.sensorId === plant.soilSensorId);
-  const moisture = sample?.relativeMoisturePercent;
-  return readingName(sample?.status ?? 'missing') +
-    (moisture == null ? '' : ' · ' + Number(moisture.toFixed(1)) + '%');
+function readingMetric(sample, readingName) {
+  const percent = sample?.relativeMoisturePercent;
+  const state = sample?.status ?? 'missing';
+  const valid = state === 'valid' && percent != null;
+  const outside = state === 'out_of_range' && percent != null;
+  return '<div class="stat-row"><strong class="reading">' + (valid || outside ? quantity(percent, '%') : '—') +
+    '</strong>' + statusBadge(readingName(state), valid ? 'ok' :
+      state === 'acquisition_failed' || state === 'invalid' ? 'error' : 'warn') + '</div>' +
+    (valid ? '<progress max="100" value="' + percent + '" aria-label="土壤相对湿度指数"></progress>' : '');
 }
 
-export function refreshPlantReadings(plants, monitoring, readingName) {
+function sampleFor(monitoring, id) {
+  return monitoring?.soil?.find(row => row.sensorId === id);
+}
+
+function probeReadout(sample, scale) {
+  const raw = sample?.rawAdcCounts;
+  return '原始值 ' + quantity(raw, ' ADC') + ' · ' + adcVoltage(raw, scale) + ' · ' + sampleTime(sample);
+}
+
+export function refreshPlantReadings(plants, monitoring, readingName, capabilities) {
   for (const plant of plants) {
-    const el = $(`[data-plant-reading="${plant.id}"]`);
-    if (el) el.textContent = plantReading(plant, monitoring, readingName);
+    const el = $('[data-plant-reading="' + plant.id + '"]');
+    if (!el) continue;
+    el.innerHTML = plant.soilSensorId == null ? statusBadge('未绑定探头') :
+      readingMetric(sampleFor(monitoring, plant.soilSensorId), readingName);
+  }
+  for (const el of document.querySelectorAll('[data-probe-reading], [data-probe-raw], [data-probe-time]')) {
+    const sample = sampleFor(monitoring, Number(el.dataset.probeReading ?? el.dataset.probeRaw ?? el.dataset.probeTime));
+    if (el.dataset.probeReading) el.innerHTML = readingMetric(sample, readingName);
+    else el.textContent = el.dataset.probeTime ? sampleTime(sample) : probeReadout(sample, capabilities.soilAdc);
+  }
+}
+
+function zoneInformation(zone, data) {
+  const rule = zone.rule;
+  const sample = sampleFor(data.monitoring, zone.representativeSensorId);
+  const record = data.recent?.records?.find(row => row.zoneId === zone.id);
+  const result = { completed: '已完成', stopped: '已停止', failed: '执行失败', unknown: '结果未知' };
+  const names = data.plants.filter(plant => plant.zoneId === zone.id).map(plant => plant.name);
+  const safeRemaining = zone.remainingMl == null ? '额度暂不可用' : '可用 ' + zone.remainingMl + ' mL';
+  const quota = '<p class="metric">' + safeRemaining + '</p><p class="description">已用 ' +
+    quantity(zone.usedMl, ' mL') + ' · 预留 ' + quantity(zone.reservedMl, ' mL') + ' · 每日上限 ' +
+    quantity(zone.dailyLimitMl, ' mL') + ' · 单次上限 ' + quantity(zone.singleLimitMl, ' mL') + '</p>';
+  const progress = zone.usedMl != null && zone.dailyLimitMl > 0
+    ? '<progress aria-label="今日已用额度" value="' + Math.min(zone.usedMl, zone.dailyLimitMl) + '" max="' +
+      zone.dailyLimitMl + '"></progress>' : '';
+  const scheduled = (rule.schedule ?? []).map(entry => minuteToText(entry.minuteOfDay) + ' · ' +
+    quantity(entry.targetVolumeMl, ' mL')).join(' / ');
+  const runtime = zone.autoRuntime;
+  const automatic = zone.autoMode === 'off' ? '仅手动灌溉' :
+      (zone.autoMode === 'scheduled' ? (scheduled ? '每日计划 ' + scheduled : '尚未设置定时时间') :
+        '当前 ' + (sample?.status === 'valid' ? quantity(sample.relativeMoisturePercent, '%') : '无有效湿度') +
+        ' · 低于 ' + quantity(rule.lowMoisturePercent, '%') + ' · 连续 ' + rule.consecutiveLowReadings +
+        ' 次 · 每次 ' + quantity(rule.smartDoseMl, ' mL') +
+        (runtime ? ' · 每 ' + quantity(runtime.sampleIntervalMs / 1000, ' 秒采集') : '') +
+        ' · 冷却 ' + quantity(rule.cooldownMs == null ? null : rule.cooldownMs / 1000, ' 秒'));
+  const runtimeNames = {
+    unavailable: '自动执行不可用', paused: '全局自动已暂停', fault: '故障锁定', time_unknown: '等待可信时间',
+    outside_window: '在允许时段外', incomplete: '配置未就绪', busy: '等待其他执行或可靠结算',
+    cooling: '冷却中', waiting_sample: '等待有效的新采样', wet: '湿度达到阈值',
+    counting: '检测到低湿度', queued: '已达到触发条件，等待设备调度', quota: '可用额度不足',
+    schedule: '等待定时时刻', executing: '正在处理此分区的自动灌溉', date_protected: '定时受日期保护限制',
+  };
+  const window = runtime ? '<p class="description">固定时区 UTC' +
+    (runtime.utcOffsetMinutes < 0 ? '−' : '+') + minuteToText(Math.abs(runtime.utcOffsetMinutes)) +
+    ' · ' + (runtime.windowEnabled ? '允许 ' + minuteToText(runtime.startMinute) + ' 至 ' +
+      minuteToText(runtime.endMinute) : '全天允许') + '</p>' : '';
+  const state = zone.autoMode === 'off' ? '' : !data.live || !runtime ? '<p class="description">当前自动状态待同步</p>' :
+    '<p class="description"><strong>' + (runtimeNames[runtime.state] ?? '等待设备状态') + '</strong>' +
+    (runtime.candidate && runtime.state === 'busy' ? ' · 已满足触发条件' : '') +
+    (runtime.coolingMs == null ? '' : ' · 约剩 ' + Math.ceil(runtime.coolingMs / 1000) + ' 秒') +
+    (runtime.nextMinuteOfDay == null ? '' : ' · 今日下一计划 ' + minuteToText(runtime.nextMinuteOfDay)) + '</p>' +
+    (runtime.lowReadings == null ? '' : '<p class="description">检测进度 ' + runtime.lowReadings + ' / ' +
+      rule.consecutiveLowReadings + '</p><progress aria-label="连续低湿度检测" value="' +
+      runtime.lowReadings + '" max="' + rule.consecutiveLowReadings + '"></progress>');
+  const controller = data.live && data.irrigation?.active?.zoneId === zone.id ?
+    '<p class="description">正在处理本分区灌溉。</p>' : '';
+  const last = record ? (record.startedAtUtcSeconds == null ? '时间未知' :
+    sampleTime({ sampledAtUtcSeconds: record.startedAtUtcSeconds })) + ' · ' + (result[record.result] ?? '结果未知') :
+    data.recent?.records ? '查询范围内暂无记录' : '记录暂不可读';
+  return quota + progress + controller + '<p class="description">' + automatic +
+    '</p>' + (zone.autoMode === 'off' ? '' : window + state) +
+    '<p class="description">关联植物 ' + names.length + ' 盆 · ' + escape(names.join('、') || '未关联') +
+    '<br>水泵 ' + escape(named(data.pumps, zone.pumpId)) + ' · 智能判断探头 ' +
+    escape(named(data.sensors, zone.representativeSensorId)) + '<br>最近灌溉 ' + escape(last) + '</p>';
+}
+
+function pumpInformation(pump, data) {
+  const irrigation = data.irrigation;
+  const current = irrigation?.active && data.zones.some(zone => zone.id === irrigation.active.zoneId && zone.pumpId === pump.id);
+  const control = !data.live ? '输出状态待同步' : irrigation?.outputAvailable === false ? '水泵控制暂不可用' :
+    current && irrigation.phase === 'running' ? '控制输出中' :
+    current ? '正在处理运行请求' : irrigation?.pumpsVerifiedOff ? '控制器空闲' : '输出状态待确认';
+  return '<p class="metric">' + (pump.flowMlPerMin == null ? '流量未标定' : quantity(pump.flowMlPerMin, ' mL/min')) +
+    '</p><p class="description">' + pumpChannel(data.capabilities, pump.channel) + ' · ' + control +
+    '<br>每秒估算 ' + quantity(pump.flowMlPerMin == null ? null : pump.flowMlPerMin / 60, ' mL/s') +
+    ' · 运行 ' + quantity(pump.minDurationMs == null ? null : pump.minDurationMs / 1000, ' 秒') + ' 至 ' +
+    quantity(pump.maxDurationMs == null ? null : pump.maxDurationMs / 1000, ' 秒') +
+    '<br>单次最长估算 ' + quantity(pump.flowMlPerMin == null || pump.maxDurationMs == null ? null :
+      pump.flowMlPerMin * pump.maxDurationMs / 60000, ' mL') + ' · 关联分区 ' +
+    escape(data.zones.find(zone => zone.pumpId === pump.id)?.name ?? '未关联') + '</p>';
+}
+
+export function refreshIrrigationCards(data) {
+  for (const zone of data.zones) {
+    const target = $('[data-zone-card="' + zone.id + '"]');
+    if (target) target.innerHTML = zoneInformation(zone, data);
+  }
+  for (const pump of data.pumps) {
+    const target = $('[data-pump-card="' + pump.id + '"]');
+    if (target) target.innerHTML = pumpInformation(pump, data);
   }
 }
 
@@ -311,39 +628,72 @@ export function renderManagement(holder, kind, data, actions) {
   holder.innerHTML = `<div class="stat-row section"><h2>${label}</h2>${navButton('add', '添加' + label, false)}</div>
     <div class="grid section">${entries.map(item => {
       let summary;
+      let state = '';
       let buttons = navButton('edit:' + item.id, kind === 'pumps' ? '编辑与标定' : '编辑');
       if (kind === 'plants') {
         const probe = data.sensors.find(entry => entry.id === item.soilSensorId);
-        summary = `${item.enabled ? '已启用' : '已停用'} · ${escape(named(data.sensors, item.soilSensorId))} · ${escape(named(data.zones, item.zoneId))}
-          <br>${probe?.dryRaw != null ? '已标定' : '未标定'} · <span data-plant-reading="${item.id}">${plantReading(item, data.monitoring, actions.reading)}</span>`;
+        state = statusBadge(item.enabled ? '已启用' : '已停用', item.enabled ? 'ok' : 'neutral');
+        summary = `<div data-plant-reading="${item.id}">${probe ?
+          readingMetric(sampleFor(data.monitoring, probe.id), actions.reading) : statusBadge('未绑定探头')}</div>
+          <p class="description">探头 ${escape(probe?.name ?? '未关联')} · 分区 ${escape(named(data.zones, item.zoneId))}</p>`;
         if (probe) buttons += navButton('sensor:' + probe.id, '标定');
+        else buttons += '<a class="button secondary" href="#plants/probes">管理探头</a>';
         buttons += navButton('toggle:' + item.id, item.enabled ? '停用' : '启用');
       } else if (kind === 'sensors') {
-        summary = `${item.channel == null ? '未绑定通道' : '通道 ' + item.channel} · ${item.dryRaw == null ? '未标定' : '已标定'}`;
+        const probe = sampleFor(data.monitoring, item.id);
+        const scale = data.capabilities.soilAdc;
+        const plant = data.plants.find(entry => entry.soilSensorId === item.id);
+        const uses = data.zones.filter(zone => zone.representativeSensorId === item.id);
+        state = statusBadge(item.channel == null ? '未配置' : item.dryRaw == null ? '未标定' : '已标定',
+          item.dryRaw == null ? 'neutral' : 'ok');
+        summary = `<div data-probe-reading="${item.id}">${readingMetric(probe, actions.reading)}</div>
+          <p class="description">${soilChannel(data.capabilities, item.channel)} · <span data-probe-time="${item.id}">${sampleTime(probe)}</span>
+          <br>植物 ${escape(plant?.name ?? '未关联')} · 分区 ${escape(named(data.zones, plant?.zoneId))}
+          ${uses.length ? '<br>用于智能判断 ' + escape(uses.map(zone => zone.name).join('、')) : ''}</p>
+          <details><summary>原始读数与干湿点</summary>
+          <p data-probe-raw="${item.id}" class="description">${probeReadout(probe, scale)}</p>
+          <p class="description">干点 ${quantity(item.dryRaw, ' ADC')} · ${adcVoltage(item.dryRaw, scale)}
+          <br>湿点 ${quantity(item.wetRaw, ' ADC')} · ${adcVoltage(item.wetRaw, scale)}</p></details>`;
         buttons += navButton('sensor:' + item.id, '标定');
+        if (uses.length) buttons += '<a class="button secondary" href="#irrigation/zones">修改智能判断探头</a>';
       } else if (kind === 'zones') {
-        const names = data.plants.filter(plant => plant.zoneId === item.id).map(plant => plant.name);
-        summary = `${escape(named(data.pumps, item.pumpId))} · ${autoModes[item.autoMode]}
-          <br>关联植物 ${escape(names.join('、') || '无')} · 代表探头 ${escape(named(data.sensors, item.representativeSensorId))}`;
+        state = statusBadge(item.autoMode === 'off' ? '仅手动' : autoModes[item.autoMode]);
+        summary = `<div data-zone-card="${item.id}">${zoneInformation(item, data)}</div>`;
+        buttons = navButton('edit:' + item.id, '编辑规则') +
+          `<a class="button secondary" href="#irrigation/${item.id}">手动灌溉</a>`;
       } else if (kind === 'groups') {
-        summary = escape(item.zoneIds.map(id => named(data.zones, id)).join(' → '));
+        state = statusBadge(item.zoneIds.length + ' 个分区');
+        const members = item.zoneIds.map(id => {
+          const plants = data.plants.filter(plant => plant.zoneId === id).map(plant => plant.name);
+          return '<li>' + escape(named(data.zones, id)) + ' · ' + escape(plants.join('、') || '暂无植物') + '</li>';
+        });
+        summary = '<ol class="member-list">' + members.join('') + '</ol>';
+        buttons += navButton('run:' + item.id, '填写各区水量');
       } else {
-        const zone = data.zones.find(z => z.pumpId === item.id);
-        summary = `${item.channel == null ? '未绑定通道' : '通道 ' + item.channel} · ${escape(zone?.name ?? '无关联分区')}
-          <br>流量 ${item.flowMlPerMin == null ? '未标定' : Number(item.flowMlPerMin.toFixed(2)) + ' mL/min'}
-          · 时限 ${item.minDurationMs == null ? '—' : item.minDurationMs / 1000}–${item.maxDurationMs == null ? '—' : item.maxDurationMs / 1000} 秒`;
+        state = statusBadge(item.flowMlPerMin == null ? '未标定' : '已标定', item.flowMlPerMin == null ? 'neutral' : 'ok');
+        summary = `<div data-pump-card="${item.id}">${pumpInformation(item, data)}</div>`;
       }
       buttons += navButton('delete:' + item.id, '删除');
-      return card(item.name, summary, buttons);
-    }).join('') || '<p class="muted">暂无配置。</p>'}</div>`;
+      return card(item.name, state, summary, buttons);
+    }).join('') || '<p class="muted">还没有' + label + '。点击上方按钮添加。</p>'}</div>`;
   holder.onclick = async event => {
     const button = event.target.closest('[data-edit]');
     if (!button) return;
     const [action, key] = button.dataset.edit.split(':');
     const id = Number(key);
     const item = entries.find(item => item.id === id);
+    if (action === 'run') {
+      const group = document.getElementById('group-run-' + id);
+      group?.scrollIntoView({ block: 'center' });
+      group?.querySelector('input')?.focus({ preventScroll: true });
+    }
     if (action === 'add' || action === 'edit') edit(actions, data, item ?? {});
-    if (action === 'delete' && item) remove(actions, endpoint, item);
+    if (action === 'delete' && item) {
+      const uses = kind === 'sensors' ? data.zones.filter(zone => zone.representativeSensorId === item.id) : [];
+      if (uses.length) actions.notify('此探头正用于' + uses.map(zone => '「' + zone.name + '」').join('、') +
+        '的智能判断，请先在分区规则中清除或更换探头。', 'warn');
+      else remove(actions, endpoint, item);
+    }
     if (action === 'sensor') sensorEditor(actions, data, data.sensors.find(entry => entry.id === id), true);
     if (action === 'toggle' && item) {
       button.disabled = true;

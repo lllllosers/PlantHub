@@ -1,12 +1,13 @@
-import { api, requestId } from './api.js';
-import { renderManagement, refreshPlantReadings, minuteToText, timeToMinute } from './management.js';
+import { api } from './api.js';
+let renderManagement, refreshPlantReadings, refreshIrrigationCards, minuteToText, timeToMinute;
+let confirmDefaults, restoreButton;
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const page = $('#page');
 const titles = { home: '阳台概览', plants: '植物管理', irrigation: '灌溉管理', history: '历史记录', settings: '系统设置' };
 const phaseNames = {
-  idle: '空闲', preparing: '保存灌溉预留', awaiting_start: '等待启动',
-  running: '灌溉运行中', stopping: '等待泵控停止反馈', settling: '正在可靠结算',
+  idle: '空闲', preparing: '正在保存本次灌溉', awaiting_start: '等待启动',
+  running: '供水控制中', stopping: '正在确认停止', settling: '正在保存灌溉结果',
 };
 const resultNames = { completed: '已完成', stopped: '已停止', failed: '执行失败', unknown: '用水结果未知' };
 const bootNames = {
@@ -23,13 +24,16 @@ const readingNames = {
   uncalibrated: '未标定', out_of_range: '超出标定范围', stale: '已过期',
 };
 const errors = {
-  connection_lost: '无法连接设备或模拟服务', invalid_response: '服务响应无法读取', busy: '设备正在执行或结算，当前请求未受理',
+  connection_lost: '无法连接设备，请检查网络', invalid_response: '无法读取设备响应', busy: '正在处理本次灌溉，请稍后',
   single_limit: '目标水量超过该分区的单次限额', daily_limit: '目标水量超过该分区的当日剩余额度',
   duration: '目标水量换算出的时长超出水泵运行范围', invalid_request: '请求参数无效',
-  fault_locked: '设备处于故障锁定状态', critical_state: '关键运行状态尚未就绪',
-  save_failed: '关键数据保存失败', not_ready: '该分区尚未满足灌溉条件',
-  invalid_time: '当前时间或额度日期未通过校验', crosses_midnight: '计划灌溉将跨过本地午夜',
-  capacity: '请求凭据暂时已满，请稍后再试', request_conflict: '该请求编号的参数与原请求冲突',
+  fault_locked: '设备因故障暂停灌溉。请检查故障后解除锁定', critical_state: '设备正在准备，请稍后操作',
+  save_failed: '灌溉数据保存异常。请在设备诊断中查看状态', not_ready: '该分区尚未满足灌溉条件',
+  invalid_time: '设备时间尚未确认，暂无法核对今日额度', crosses_midnight: '本次灌溉会跨过午夜，请减少水量或稍后再试',
+  capacity: '短时间内灌溉操作过多，请稍后再试。', request_conflict: '本次操作与之前的操作重复，请核对后重新发起',
+  ticket_unavailable: '暂时无法发起操作，请稍后再试',
+  restore_changed: '保存值已变化。请重新查看变化并确认。',
+  restore_unconfirmed: '暂时无法确认恢复结果。请关闭窗口，重新读取设置和自动暂停状态。',
   action_unavailable: '当前状态无法执行此操作，请确认停泵及结算状态',
   configuration_unavailable: '无法读取生效配置', history_read_failed: '无法读取灌溉记录',
   invalid_intervals: '采集或刷新间隔超出可设置范围', invalid_sensor_inputs: '模拟输入超出有效范围',
@@ -42,45 +46,69 @@ const errors = {
   unknown_zone: '仍有植物或分组关联该分区',
   accounting_binding: '该分区已有当日额度记录，当前不能删除或更改其水泵通道',
   invalid_soil_calibration: '干燥参考值和湿润参考值必须不同',
+  soil_point_required: '请分别填写干点和湿点', soil_adc_integer: 'ADC 原始值须为整数',
+  soil_adc_range: 'ADC 原始值超出当前设备的有效范围', soil_voltage_number: '请填写有效的电压数值',
+  soil_voltage_range: '电压超出当前设备的有效换算范围',
   invalid_pump_flow: '请填写有效的标定水量与时长',
   invalid_pump_limits: '最长运行时长必须大于或等于最短运行时长，两者都须为正数',
+  invalid_limits: '水泵运行时限有误，请检查水泵设置',
+  invalid_flow: '水泵流量有误，请检查标定数据',
   invalid_schedule_minute: '请填写有效的定时时刻',
   duplicate_schedule_minute: '同一分区的定时时刻不能重复',
   invalid_dose_or_limit: '已填写的剂量和额度须为正数',
   too_few_group_members: '分组至少需要两个不同的分区', duplicate_group_member: '请移除重复的分区',
   missing_pump_calibration: '请先绑定水泵通道并标定流量', missing_pump_limits: '请先设置水泵运行时限',
   missing_dose_limits: '请先设置分区的单次与每日上限', no_enabled_plants: '分区至少需要一盆已启用的植物',
-  too_short: '目标水量对应的时长短于水泵的最短有效时长', too_long: '目标水量对应的时长超过允许上限',
+  too_short: '水量太少，请增加本次灌水量', too_long: '本次水量对应的运行时间过长，请减少水量',
   invalid_moisture_threshold: '低湿度阈值须在 0 到 100% 之间', invalid_consecutive_count: '连续采样次数须为正整数',
   invalid_cooldown: '冷却时间须为正数', not_found: '该项目已被删除或当前不可用',
-  output_disabled: '泵输出不可用，当前不能执行灌溉',
+  output_disabled: '水泵控制暂不可用，请检查设备状态',
   invalid_credentials: '请检查 Wi-Fi 名称及密码',
 };
-const sources = { manual: '手动', scheduled: '定时', smart: '智能' };
+const sources = { manual: '手动', scheduled: '定时', smart: '智能', group: '分组' };
 const stopReasons = { planned: '计划结束', manual: '人工停止', maximum_duration: '达到最长时限',
   clock_fault: '时钟异常', device_fault: '设备故障', interrupted: '执行中断', none: '未记录原因' };
 const autoModes = { off: '关闭', scheduled: '定时', smart: '智能' };
-const retryWindowMs = 600000;
+const retryWindowMs = 290000;
+const unknownRequest = '暂时无法确认本次是否已执行，请先核对历史和设备状态。';
 let route = '';
 let pageVersion = 0;
 let status;
 let irrigation;
 let plants = [];
 let zones = [];
-let refreshTimer;
 let statusTimer;
 let statusPolling = false;
-let stopPending = false;
+let statusRevision = 0;
+let statusFailures = 0;
+let lastStatusAt = -Infinity;
+let stateLive = false;
+let stopPending = (() => {
+  try { return sessionStorage.getItem('planthub-stop-pending') === '1'; }
+  catch { return false; }
+})();
 let stopSubmitting = false;
 let automaticAction = '';
 let historyCursor = null;
+let irrigationView = null;
+let plantMonitor = null;
+let homeRecent;
+let homeCheckedAt = -Infinity;
+let recentNeedsRefresh = true;
 const tracked = restoreRequests();
+const feedbackTimeouts = new WeakMap();
 
 function restoreRequests() {
   try {
     const saved = JSON.parse(sessionStorage.getItem('planthub-requests') ?? '[]');
-    return new Map(saved.filter(([, item]) => item?.body && withinWallRetryWindow(item))
-      .map(([zone, item]) => [zone, { ...item, sending: false, checking: false }]));
+    return new Map(saved.filter(([, item]) => item?.body?.requestId &&
+      (!item.finished || item.stage === 'ended' || item.unknown || (item.tone === 'warn' && !item.result)))
+      .map(([zone, item]) => [zone, {
+        body: item.body, sentAt: item.sentAt, stage: item.stage, result: item.result,
+        finished: item.finished, acknowledged: item.acknowledged,
+        unknown: item.unknown ?? (!item.stage || item.result === 'unknown'),
+        retry: !item.finished && item.retry && withinWallRetryWindow(item),
+      }]));
   } catch {
     return new Map();
   }
@@ -91,18 +119,16 @@ function withinWallRetryWindow(item) {
   return age >= 0 && age < retryWindowMs;
 }
 
-function mayRetry(item, device = status) {
-  if (!withinWallRetryWindow(item)) return false;
-  if (!Number.isInteger(item.sentUtcSeconds) || !Number.isInteger(device?.utcSeconds)) {
-    return Date.now() - item.sentAt < retryWindowMs / 10;
-  }
-  const elapsed = (device.utcSeconds - item.sentUtcSeconds) * 1000;
-  return elapsed >= 0 && elapsed + 1000 < retryWindowMs;
-}
+function mayRetry(item) { return withinWallRetryWindow(item); }
 
 function rememberRequests() {
   try {
-    sessionStorage.setItem('planthub-requests', JSON.stringify([...tracked]));
+    sessionStorage.setItem('planthub-requests', JSON.stringify([...tracked]
+      .filter(([, item]) => !item.finished || item.stage === 'ended' || item.unknown)
+      .map(([key, item]) => [key, {
+        body: item.body, sentAt: item.sentAt, stage: item.stage, result: item.result, finished: item.finished,
+        unknown: item.unknown, retry: item.retry, acknowledged: item.acknowledged,
+      }])));
   } catch {
     // 浏览器限制会话存储时，在当前页面保留请求。
   }
@@ -129,14 +155,58 @@ function feedback(element, message, tone = 'ok') {
   element.dataset.tone = tone;
 }
 
+function temporaryFeedback(element, message, tone = 'ok') {
+  if (!element) return;
+  clearTimeout(feedbackTimeouts.get(element));
+  feedback(element, message, tone);
+  if (!message) return;
+  feedbackTimeouts.set(element, setTimeout(() => {
+    if (element.textContent === message && element.dataset.tone === tone) feedback(element, '');
+  }, tone === 'ok' ? 4000 : 10000));
+}
+
+function queueStatus() {
+  statusRevision++;
+  void pollStatus();
+}
+
+function connectionLost(message) {
+  stateLive = false;
+  const connection = $('#connection');
+  connection.textContent = '连接断开';
+  connection.dataset.tone = 'error';
+  feedback($('#state-age'), message ?? '连接中断。页面数据来自上次读取，暂无法确认当前状态。', 'warn');
+  if ($('#home-execution')) $('#home-execution').innerHTML = '';
+  if ($('#execution')) renderExecution();
+  if (irrigationView) {
+    irrigationView.live = false;
+    refreshIrrigationCards(irrigationView);
+  }
+  for (const form of page.querySelectorAll('.irrigation-form')) {
+    delete form.dataset.availability;
+    form.dispatchEvent(new Event('availability'));
+  }
+}
+
+function markStopPending(value) {
+  stopPending = value;
+  try { sessionStorage.setItem('planthub-stop-pending', value ? '1' : '0'); }
+  catch { /* 当前页面继续跟踪停止状态。 */ }
+}
+
 function explain(error) {
-  return errors[error.message] ?? `操作失败（${error.message}）`;
+  return errors[error.message] ?? `设备未能完成此操作。参考代码 ${error.message}`;
 }
 
 function autoText() {
   if (!irrigation || !status) return '—';
   if (irrigation.automaticPaused) return '全局自动已暂停';
   return status.automaticConfigured ? '已配置自动灌溉' : '各分区自动模式已关闭';
+}
+
+function executionPhase(current) {
+  return current.phase === 'running' && current.pumpsVerifiedOff
+    ? '已报告停泵，等待结算' : enumText(phaseNames, current.phase);
 }
 
 function updateStatusViews() {
@@ -146,11 +216,11 @@ function updateStatusViews() {
   $('#simulation-mark').hidden = status.mode !== 'simulation';
   $('#footer-mode').textContent = status.mode === 'simulation' ? 'Windows 模拟设备 · 无物理输出' :
     (status.stationIp ?? '设备地址不可用');
-  $('#stop-all').disabled = stopPending || stopSubmitting;
-  $('.modal-stop').disabled = stopPending || stopSubmitting;
+  $('#stop-all').disabled = stopSubmitting;
+  for (const button of document.querySelectorAll('.modal-stop')) button.disabled = stopSubmitting;
   if ($('#summary')) {
     const device = status.bootStatus === 'ready' && irrigation.phase !== 'idle'
-      ? enumText(phaseNames, irrigation.phase) : enumText(bootNames, status.bootStatus);
+      ? executionPhase(irrigation) : enumText(bootNames, status.bootStatus);
     const locked = irrigation.fault !== 'none' ? ' · 故障锁定' : '';
     $('#summary').innerHTML = `
       <div class="summary-group"><span class="muted">设备状态</span><strong>${device}${locked}</strong>
@@ -159,50 +229,112 @@ function updateStatusViews() {
       <div class="summary-group"><span class="muted">今日已用额度</span><strong>${display(status.todayUsedMl, ' mL')}</strong></div>
       ${irrigation.automaticPaused ? '<a class="button secondary" href="#irrigation">查看与恢复自动灌溉</a>' : ''}
       <a class="button secondary" href="#history">查看记录</a>`;
+    $('#home-execution').innerHTML = stateLive && irrigation.active ? executionDetails(irrigation.active, irrigation.group) : '';
   }
   if ($('#execution')) renderExecution();
 }
 
 async function pollStatus() {
   clearTimeout(statusTimer);
-  if (statusPolling) return;
+  if (statusPolling || document.hidden) return;
   statusPolling = true;
+  const revision = statusRevision;
+  const screen = pageVersion;
   try {
-    [status, irrigation] = await Promise.all([api('/status'), api('/irrigation/status')]);
-    if (stopPending && irrigation.automaticPaused && irrigation.pumpsVerifiedOff &&
+    if (stateLive && irrigation?.active && performance.now() - lastStatusAt > 3500)
+      connectionLost('执行状态正在重新同步。');
+    const device = await api('/status');
+    if (revision !== statusRevision || screen !== pageVersion) return;
+    const current = await api('/irrigation/status');
+    if (revision !== statusRevision || screen !== pageVersion) return;
+    const resuming = !stateLive || (status?.monotonicMs != null && device.monotonicMs < status.monotonicMs);
+    const changed = irrigation?.phase !== current.phase || irrigation?.active?.executionId !== current.active?.executionId;
+    if (resuming || (changed && current.phase !== 'preparing') || device.todayUsedMl !== status?.todayUsedMl)
+      recentNeedsRefresh = true;
+    status = device;
+    irrigation = current;
+    stateLive = true;
+    lastStatusAt = performance.now();
+    feedback($('#state-age'), '');
+    if (resuming) {
+      if ($('#reload-page')) void navigate();
+      if (irrigationView) irrigationView.checkedAt = -Infinity;
+      homeCheckedAt = -Infinity;
+      for (const form of page.querySelectorAll('.irrigation-form')) delete form.dataset.availability;
+    }
+    const system = $('#system-form');
+    if (system && (resuming || performance.now() - Number(system.dataset.syncedAt ?? 0) >= 15000)) {
+      system.dataset.syncedAt = String(performance.now());
+      system.dispatchEvent(new Event('settings-refresh'));
+    }
+    if (stopPending && !stopSubmitting && irrigation.automaticPaused && irrigation.pumpsVerifiedOff &&
         irrigation.phase === 'idle' && irrigation.stateReliable) {
-      stopPending = false;
-      stopMessage(status.mode === 'device' ? '泵控已报告停止，自动灌溉已暂停。' : '灌溉已停止，自动灌溉已暂停。');
+      markStopPending(false);
+      stopMessage(status.mode === 'device' ? '泵控已报告停止，自动灌溉已暂停。' : '灌溉已停止，自动灌溉已暂停。', 'ok', true);
     } else if (stopPending && irrigation.runtimeSaveFailed) {
       stopMessage('停止指令已提交，结算保存失败，服务将继续尝试保存。', 'error');
     } else if (stopPending && status.bootStatus !== 'ready') {
-      stopPending = false;
       stopMessage('已发出停止指令，当前无法确认停止状态。', 'warn');
     }
     updateStatusViews();
     if (automaticAction === 'resume' && !irrigation.automaticPaused ||
         automaticAction === 'unlock' && irrigation.fault === 'none') {
-      feedback($('#execution-feedback'), automaticAction === 'resume' ? '已恢复自动灌溉。' : '故障锁定已解除。');
+      temporaryFeedback($('#execution-feedback'), automaticAction === 'resume' ? '已恢复自动灌溉。' : '故障锁定已解除。');
       automaticAction = '';
     } else if (automaticAction && irrigation.runtimeSaveFailed) {
       feedback($('#execution-feedback'), '关键状态保存失败，等待服务重试。', 'error');
     }
+    if (route === 'home' && $('#metrics') &&
+        (performance.now() - homeCheckedAt >= status.dashboardRefreshMs || (changed && current.phase === 'idle'))) {
+      homeCheckedAt = performance.now();
+      await refreshMonitoring(screen, revision);
+    } else if (route === 'plants' && plantMonitor) {
+      await plantMonitor(revision);
+    }
+    if (revision !== statusRevision || screen !== pageVersion) return;
     if (route === 'irrigation') {
-      if ($('#irrigation-tab .quota')) {
-        zones = await api('/zones');
+      if ($('#irrigation-tab .irrigation-form')) {
+        if (irrigation.phase === 'idle' || changed || resuming) {
+          const updated = await api('/zones');
+          if (revision !== statusRevision || screen !== pageVersion) return;
+          zones = updated;
+        }
         updateQuota();
       }
-      await observeRequests();
+      if (irrigationView) {
+        const view = irrigationView;
+        view.irrigation = irrigation;
+        view.live = true;
+        if (view.tab === 'zones' && (changed || performance.now() - view.checkedAt >= 4000)) {
+          view.checkedAt = performance.now();
+          const [updatedZones, monitoring] = await Promise.all([api('/zones?view=automation'), api('/monitoring/latest')]);
+          if (revision !== statusRevision || irrigationView !== view) return;
+          if (recentNeedsRefresh && irrigation.phase === 'idle') {
+            const recent = await api('/history/irrigation?latestPerZone=1').catch(() => null);
+            if (revision !== statusRevision || irrigationView !== view) return;
+            view.recent = recent;
+            recentNeedsRefresh = false;
+          }
+          Object.assign(view, { zones: updatedZones, monitoring });
+        }
+        if (irrigationView === view && revision === statusRevision) refreshIrrigationCards(view);
+      }
     }
+    if (revision === statusRevision) await observeRequests();
+    statusFailures = 0;
   } catch (error) {
-    const connection = $('#connection');
-    connection.textContent = '连接断开';
-    connection.dataset.tone = 'error';
-    if (stopPending) stopMessage('连接中断，暂时无法确认是否已停止。', 'warn');
+    if (revision === statusRevision) {
+      statusFailures++;
+      connectionLost();
+      if (stopPending) stopMessage('连接中断，暂时无法确认是否已停止。', 'warn');
+    }
   } finally {
     statusPolling = false;
-    const delay = route === 'irrigation' || stopPending ? 600 : (status?.dashboardRefreshMs ?? 5000);
-    statusTimer = setTimeout(pollStatus, delay);
+    const executionPage = route === 'irrigation' || route === 'home';
+    const active = stopPending || (executionPage && irrigation?.phase && irrigation.phase !== 'idle');
+    const delay = statusFailures ? Math.min(20000, 4000 * statusFailures) : active ? 800 :
+      route === 'irrigation' ? 4000 : route === 'home' || route === 'plants' ? (status?.dashboardRefreshMs ?? 5000) : 5000;
+    if (!document.hidden) statusTimer = setTimeout(pollStatus, revision !== statusRevision ? 0 : delay);
   }
 }
 
@@ -211,19 +343,23 @@ function home() {
     '<div id="metrics" class="grid metrics"></div><section class="section"><h2>我的植物</h2>' +
     '<div id="plant-readings" class="grid"></div></section><section class="section"><h2>灌溉概览</h2>' +
     '<div id="summary" class="card summary" aria-live="polite">正在读取设备状态…</div></section>' +
+    '<div id="home-execution"></div>' +
     '<p id="monitor-feedback" class="feedback" hidden></p>';
-  if (status && irrigation) updateStatusViews();
+  if (stateLive && status && irrigation) updateStatusViews();
 }
 
-async function refreshMonitoring(version) {
+async function refreshMonitoring(version, revision) {
   try {
-    const [latest, configuredPlants, configuredZones, recent, device] = await Promise.all([
-      api('/monitoring/latest'), api('/plants'), api('/zones'),
-      api('/history/irrigation?latestPerZone=1').catch(() => ({ records: null })),
-      status ?? api('/status'),
+    const [latest, configuredPlants, configuredZones, recent] = await Promise.all([
+      api('/monitoring/latest'), api('/plants'), api('/zones?view=summary'),
+      recentNeedsRefresh && (!homeRecent || irrigation.phase === 'idle')
+        ? api('/history/irrigation?latestPerZone=1').catch(() => ({ records: null })) : homeRecent,
     ]);
-    if (version !== pageVersion) return;
-    status ??= device;
+    if (version !== pageVersion || revision !== statusRevision) return;
+    if (recent !== homeRecent) {
+      homeRecent = recent;
+      recentNeedsRefresh = false;
+    }
     plants = configuredPlants;
     zones = configuredZones;
     const air = latest.air;
@@ -246,11 +382,11 @@ async function refreshMonitoring(version) {
       const previous = recent.records?.find(record => record.zoneId === zone?.id);
       const readingStatus = plant.soilSensorId == null ? '未绑定探头' :
         plant.sensorChannel == null ? '未绑定通道' : enumText(readingNames, reading?.status ?? 'missing');
-      return `<article class="card"><div class="card-title"><img alt="" src="/plant.svg">
+      return `<article class="card business-card"><div class="card-title"><img alt="" src="/plant.svg">
         <div><h3>${safe(plant.name)}</h3><p class="description">${plant.enabled ? '已启用' : '已停用'} · ${plant.zoneId == null ? '未关联分区' : safe(zoneName(plant.zoneId))}</p></div>
         ${badge(readingStatus, valid ? 'ok' : 'warn')}</div>
-        <div class="stat-row"><span class="muted">土壤相对湿度</span><strong class="reading">${fixed(moisture, 0)}<small>%</small></strong></div>
-        ${moisture == null ? '' : `<progress max="100" value="${moisture}" aria-label="土壤相对湿度指数"></progress>`}
+        <div class="stat-row"><span class="muted">土壤相对湿度指数</span><strong class="reading">${fixed(moisture, 0)}${moisture == null ? '' : '<small>%</small>'}</strong></div>
+        ${!valid || moisture == null ? '' : `<progress max="100" value="${moisture}" aria-label="土壤相对湿度指数"></progress>`}
         <p class="description">${stamp(reading?.sampledAtUtcSeconds)}</p>
         ${zone ? `<p class="description">自动${enumText(autoModes, zone.autoMode)}
           ${zone.autoMode === 'smart' ? ' · 低于 ' + display(zone.rule.lowMoisturePercent, '%') : ''}
@@ -263,9 +399,7 @@ async function refreshMonitoring(version) {
     }).join('') || '<p class="muted">暂无配置的植物。</p>';
     feedback($('#monitor-feedback'), '');
   } catch (error) {
-    if (version === pageVersion) feedback($('#monitor-feedback'), explain(error), 'error');
-  } finally {
-    if (version === pageVersion) refreshTimer = setTimeout(() => refreshMonitoring(version), status?.dashboardRefreshMs ?? 5000);
+    if (version === pageVersion && revision === statusRevision) feedback($('#monitor-feedback'), explain(error), 'error');
   }
 }
 
@@ -274,11 +408,14 @@ const irrigationTabs = { manual: '手动灌溉', zones: '分区与规则', group
 function managementActions() {
   return {
     explain,
+    sync: () => queueStatus(),
+    live: () => stateLive,
     reading: key => readingNames[key] ?? '未知状态',
     notify: (message, tone) => feedback($('#operation-feedback'), message, tone),
     reload: async message => {
       await navigate();
-      feedback($('#operation-feedback'), message);
+      queueStatus();
+      temporaryFeedback($('#operation-feedback'), message);
     },
   };
 }
@@ -293,21 +430,22 @@ function renderPlants(data, selected, version) {
     plant?.scrollIntoView({ block: 'center' });
     plant?.querySelector('button')?.focus({ preventScroll: true });
   }
-  const update = async () => {
+  if (selected === 'probes') $('#probe-list').scrollIntoView({ block: 'start' });
+  plantMonitor = async revision => {
     try {
       const snapshot = await api('/monitoring/latest');
-      if (version === pageVersion) refreshPlantReadings(data.plants, snapshot, key => readingNames[key] ?? '未知状态');
+      if (version === pageVersion && revision === statusRevision) refreshPlantReadings(data.plants, snapshot,
+        key => readingNames[key] ?? '未知状态', data.capabilities);
     } catch {
       // 顶部连接状态统一反馈，保留上次可见资料。
-    } finally {
-      if (version === pageVersion) refreshTimer = setTimeout(update, status?.dashboardRefreshMs ?? 5000);
     }
   };
-  refreshTimer = setTimeout(update, status?.dashboardRefreshMs ?? 5000);
 }
 
 function irrigationPage(selected, data) {
   const tab = Object.hasOwn(irrigationTabs, selected) ? selected : 'manual';
+  irrigationView = tab === 'zones' || tab === 'pumps'
+    ? { ...data, tab, live: stateLive, checkedAt: performance.now() } : null;
   const links = Object.entries(irrigationTabs).map(([id, label]) => `<a class="button secondary" href="#irrigation/${id}"
     ${id === tab ? 'aria-current="page"' : ''}>${label}</a>`).join('');
   page.innerHTML = heading(titles.irrigation, '设置供水方式，查看执行和保护状态。') +
@@ -337,7 +475,6 @@ function irrigationPage(selected, data) {
   }
   for (const form of page.querySelectorAll('.irrigation-form')) wireIrrigation(form, selected);
   renderExecution();
-  void observeRequests();
   updateQuota();
 }
 
@@ -348,10 +485,7 @@ function quotaText(zone) {
 
 function manualCard(zone) {
   const linked = plants.filter(plant => plant.zoneId === zone.id).map(plant => plant.name);
-  const limit = Math.min(zone.singleLimitMl ?? 0, zone.dailyLimitMl ?? 0);
-  const choices = [20, 50, 100].filter(dose => dose <= limit);
-  if (!choices.length && limit > 0) choices.push(limit);
-  return `<form class="card irrigation-form" data-key="${zone.id}" data-zone="${zone.id}">
+  return `<form class="card business-card irrigation-form" data-key="${zone.id}" data-zone="${zone.id}">
     <div class="card-title"><div><h3>${safe(zone.name)}</h3><p class="description">${safe(linked.join('、') || '暂无关联植物')}
     · ${zone.pumpChannel == null ? '未绑定水泵通道' : '水泵通道 ' + zone.pumpChannel}</p></div>
     ${badge('自动' + enumText(autoModes, zone.autoMode))}</div>
@@ -359,21 +493,29 @@ function manualCard(zone) {
     <p class="description">单次上限 ${display(zone.singleLimitMl, ' mL')} · 每日上限 ${display(zone.dailyLimitMl, ' mL')}</p>
     <p class="zone-details quota">${quotaText(zone)}</p>
     <label class="section">目标水量 (mL)<input name="dose" type="number" min="1" max="4294967295" step="1" required></label>
-    <div class="dose-options">${choices.map(dose => `<button type="button" class="secondary quick-dose" data-dose="${dose}">${dose} mL</button>`).join('')}</div>
+    <div class="dose-options">${quickDoseButtons(zone.quickDosesMl)}</div>
+    <p class="description dose-blocked" hidden></p>
     ${executionFields('开始手动灌溉')}</form>`;
 }
 
+function quickDoseButtons(choices = []) {
+  return choices.map(dose => `<button type="button" class="secondary quick-dose" data-dose="${dose}">${dose} mL</button>`).join('');
+}
+
 function groupCard(group) {
-  return `<form class="card irrigation-form" data-key="group:${group.id}" data-group="${group.id}">
+  return `<form class="card business-card irrigation-form" id="group-run-${group.id}" data-key="group:${group.id}" data-group="${group.id}">
     <h3>${safe(group.name)}</h3><p class="description">按成员顺序依次运行。请填写各分区的目标水量。</p>
-    <div class="grid section">${group.zoneIds.map((id, index) => `<label>${index + 1}. ${safe(zoneName(id))} (mL)
-      <input name="dose" type="number" min="1" max="4294967295" step="1" required></label>`).join('')}</div>
+    <div class="grid section">${group.zoneIds.map((id, index) => `<div data-dose-zone="${id}">
+      <label>${index + 1}. ${safe(zoneName(id))} (mL)
+      <input name="dose" type="number" min="1" max="4294967295" step="1" required></label>
+      <div class="dose-options"></div><p class="description dose-blocked" hidden></p></div>`).join('')}</div>
     ${executionFields('开始分组灌溉')}</form>`;
 }
 
 function executionFields(label) {
-  return `<p class="description estimate" role="status"></p><div class="actions"><button type="submit">${label}</button>
-    <button type="button" class="secondary retry" hidden>重试原请求</button></div>
+  return `<p class="description estimate" role="status"></p><div class="actions"><button type="submit" disabled>${label}</button>
+    <button type="button" class="secondary retry" hidden>查询原操作结果</button>
+    <button type="button" class="secondary acknowledge" hidden>已核对设备和历史</button></div>
     <p class="feedback request-feedback" role="status" hidden></p>`;
 }
 
@@ -391,45 +533,80 @@ function wireIrrigation(form, selected) {
       { zoneId: key, targetVolumeMl: doses[0] };
   };
   const output = $('.estimate', form);
-  let timer, version = 0;
+  const sameInput = intent => JSON.stringify(intent) === JSON.stringify(request());
+  let timer, version = 0, issuing = false;
   const preview = () => {
     clearTimeout(timer);
     const mine = ++version;
+    form.dataset.previewReady = '';
+    renderRequest(key);
+    if (!stateLive || document.hidden) {
+      output.textContent = '同步设备状态后可预览。';
+      return;
+    }
     if (!doseInputs.every(input => input.value && input.validity.valid)) {
       output.textContent = '';
       return;
     }
+    const statusAtPreview = statusRevision;
     timer = setTimeout(async () => {
+      if (document.hidden || !form.isConnected || statusAtPreview !== statusRevision) return;
       try {
-        const result = await api('/irrigation/preview', 'POST', request());
-        if (mine === version) output.textContent = '计划 ' + result.targetVolumeMl + ' mL · 预计运行 ' +
-          Number((result.plannedDurationMs / 1000).toFixed(3)) + ' 秒';
+        const intent = request();
+        const result = await api('/irrigation/preview', 'POST', intent);
+        if (mine === version && statusAtPreview === statusRevision && stateLive && sameInput(intent) && form.isConnected) {
+          output.textContent = '计划 ' + result.targetVolumeMl + ' mL · 预计运行 ' +
+            Number((result.plannedDurationMs / 1000).toFixed(3)) + ' 秒';
+          form.dataset.previewReady = 'true';
+          renderRequest(key);
+        }
       } catch (error) { if (mine === version) output.textContent = explain(error); }
     }, 160);
   };
   form.addEventListener('input', preview);
-  form.querySelectorAll('.quick-dose').forEach(button => button.addEventListener('click', () => {
-    doseInputs[0].value = button.dataset.dose;
+  form.addEventListener('availability', preview);
+  form.addEventListener('click', event => {
+    const button = event.target.closest('.quick-dose');
+    if (!button) return;
+    const field = button.closest('[data-dose-zone]');
+    (field ? $('[name="dose"]', field) : doseInputs[0]).value = button.dataset.dose;
     preview();
-  }));
-  form.addEventListener('submit', event => {
+  });
+  form.addEventListener('submit', async event => {
     event.preventDefault();
     const pending = tracked.get(key);
-    if (pending && !pending.finished) return;
-    const body = { requestId: requestId(), ...request() };
-    const next = { body, sentAt: Date.now(), sentUtcSeconds: status?.utcSeconds, message: '正在提交请求…', tone: 'ok' };
-    tracked.set(key, next);
-    sendRequest(key, next);
+    if (!stateLive || issuing || form.dataset.previewReady !== 'true' || blockNewRequest(pending)) return;
+    issuing = true;
+    const intent = request();
+    form.dataset.issuing = 'true';
+    renderRequest(key);
+    try {
+      await api('/irrigation/preview', 'POST', intent);
+      if (!stateLive || !form.isConnected || !sameInput(intent)) return;
+      const { requestId } = await api('/irrigation/tickets', 'POST', {});
+      if (!stateLive || !form.isConnected || !sameInput(intent)) return;
+      const next = { body: { requestId, ...intent }, sentAt: Date.now(), unknown: true };
+      tracked.set(key, next);
+      await sendRequest(key, next);
+    } catch (error) {
+      feedback($('.request-feedback', form), explain(error), 'error');
+    } finally {
+      issuing = false;
+      form.dataset.issuing = '';
+      preview();
+    }
   });
   $('.retry', form).addEventListener('click', async () => {
     const item = tracked.get(key);
-    if (!item?.retry || item.checking || item.sending) return;
-    try {
-      const device = await api('/status');
-      if (item.retry && !item.sending && mayRetry(item, device)) await sendRequest(key, item);
-    } catch (error) {
-      feedback($('.request-feedback', form), explain(error), 'error');
-    }
+    if (!stateLive || !item?.retry || item.checking || item.sending) return;
+    if (mayRetry(item)) await sendRequest(key, item, true);
+  });
+  $('.acknowledge', form).addEventListener('click', () => {
+    const item = tracked.get(key);
+    if (!item?.unknown || !item.finished) return;
+    item.acknowledged = true;
+    rememberRequests();
+    renderRequest(key);
   });
   if (Number(selected) === key) doseInputs[0].focus();
   renderRequest(key);
@@ -437,10 +614,27 @@ function wireIrrigation(form, selected) {
 }
 
 function updateQuota() {
-  if (!$('#irrigation-tab .quota')) return;
-  for (const row of page.querySelectorAll('form[data-zone]')) {
-    const zone = zones.find(entry => entry.id === Number(row.dataset.zone));
-    if (zone) $('.quota', row).textContent = quotaText(zone);
+  if (!$('#irrigation-tab')) return;
+  for (const row of page.querySelectorAll('form[data-zone], [data-dose-zone]')) {
+    const zone = zones.find(entry => entry.id === Number(row.dataset.zone ?? row.dataset.doseZone));
+    if (!zone) continue;
+    if ($('.quota', row)) $('.quota', row).textContent = quotaText(zone);
+    feedback($('.dose-blocked', row), zone.quickDoseBlocked ? explain({ message: zone.quickDoseBlocked }) : '', 'warn');
+    const choices = JSON.stringify(zone.quickDosesMl ?? []);
+    if (row.dataset.choices !== choices) {
+      row.dataset.choices = choices;
+      $('.dose-options', row).innerHTML = quickDoseButtons(zone.quickDosesMl);
+      const form = row.closest('.irrigation-form');
+      renderRequest(form.dataset.group ? form.dataset.key : Number(form.dataset.key));
+    }
+  }
+  const availability = JSON.stringify([stateLive, zones, irrigation?.phase, irrigation?.fault,
+      irrigation?.stateReliable, irrigation?.outputAvailable]);
+  for (const form of page.querySelectorAll('.irrigation-form')) {
+    if (form.dataset.availability !== availability) {
+      form.dataset.availability = availability;
+      form.dispatchEvent(new Event('availability'));
+    }
   }
 }
 
@@ -450,10 +644,36 @@ async function action(path, message) {
     await api('/irrigation/' + path, 'POST', {});
     automaticAction = path;
     feedback(output, message);
-    void pollStatus();
+    queueStatus();
   } catch (error) {
-    feedback(output, explain(error), 'error');
+    if (!error.status || error.message === 'save_failed') feedback(output, explain(error), 'error');
+    else temporaryFeedback(output, explain(error), 'error');
+    queueStatus();
   }
+}
+
+function executionDetails(active, group) {
+  if (!active) return '';
+  const seconds = ms => ms == null ? '—' : display(Number((ms / 1000).toFixed(3)), ' 秒');
+  return `<div class="run-details"><p class="description">
+    ${safe(active.zoneName ?? zoneName(active.zoneId))} · ${enumText(sources, active.source)}
+    · 目标 ${active.targetVolumeMl} mL · 执行编号 ${safe(active.executionId)}</p>
+    <p class="description">${safe(active.pumpName ?? '水泵')} · 通道 ${display(active.channel)}
+    · 计划 ${seconds(active.plannedDurationMs)} · 确认后运行 ${seconds(active.elapsedMs)}
+    · 估算水量 ${active.estimatedVolumeMl == null ? '—' : display(Number(active.estimatedVolumeMl.toFixed(2)), ' mL')}</p>
+    ${active.plannedProgressMs == null ? '' : `<progress aria-label="计划时间进度"
+      max="${active.plannedDurationMs}" value="${active.plannedProgressMs}"></progress>`}
+    <p class="description">计划剩余 ${seconds(active.remainingMs)}
+    ${active.remainingMs === 0 ? ' · 等待设备确认停止' : ''}</p>
+    ${group ? `<p class="description" id="group-progress">${safe(group.name ?? '灌溉分组')}
+    · 第 ${group.memberIndex + 1} / ${group.memberCount} 个分区
+    · 已确认完成 ${group.completedCount} 个${group.completedCount ?
+      '（' + safe(group.zoneIds.slice(0, group.completedCount).map(zoneName).join('、')) + '）' : ''}
+    ${group.ending ? ' · ' + (group.ending === 'completed' ? '已确认停泵' : enumText(resultNames, group.ending)) + '，等待可靠结算' +
+        (group.memberIndex + 1 < group.memberCount ? '，已取消后续分区' : '') :
+      ' · 后续计划 ' + safe(group.zoneIds.slice(group.memberIndex + 1).map((id, index) =>
+        zoneName(id) + ' ' + group.orderedDosesMl[group.memberIndex + index + 1] + ' mL').join('、') || '无')}</p>` : ''}
+    </div>`;
 }
 
 function renderExecution() {
@@ -462,15 +682,11 @@ function renderExecution() {
   $('#outputs-disabled').hidden = irrigation.outputAvailable !== false;
   const { phase, active, fault, automaticPaused, pumpsVerifiedOff, stateReliable, runtimeSaveFailed, group } = irrigation;
   holder.innerHTML = `<div class="summary-group"><span class="muted">执行状态</span>
-    <strong>${enumText(phaseNames, phase)}</strong>${active ? `<p class="description">${safe(zoneName(active.zoneId))}
-      · ${enumText(sources, active.source)} · 目标 ${active.targetVolumeMl} mL
-      ${active.estimatedVolumeMl == null ? '' : ' · 目前估算 ' + Number(active.estimatedVolumeMl.toFixed(2)) + ' mL'}</p>` : ''}
-      ${group ? `<p class="description" id="group-progress">分组第 ${group.memberIndex + 1} / ${group.memberCount} 个分区
-      · 待执行 ${safe(group.zoneIds.slice(group.memberIndex + 1).map(zoneName).join('、') || '无')}</p>` : ''}</div>
-    <div class="summary-group"><span class="muted">剩余时间</span><strong>${active?.remainingMs == null ? '—' : display(Math.ceil(active.remainingMs / 1000), ' 秒')}</strong></div>
+    <strong>${stateLive ? executionPhase(irrigation) : '当前状态未知'}</strong>
+    ${stateLive ? executionDetails(active, group) : ''}</div>
     <div class="summary-group"><span class="muted">自动与故障</span><strong>${autoText()}</strong>
     <p class="description">${enumText(faultNames, fault)}${runtimeSaveFailed ? ' · 关键状态保存失败' : ''}</p></div>`;
-  const canAct = phase === 'idle' && pumpsVerifiedOff && stateReliable && status?.bootStatus === 'ready';
+  const canAct = stateLive && phase === 'idle' && pumpsVerifiedOff && stateReliable && status?.bootStatus === 'ready';
   $('#resume').hidden = !automaticPaused;
   $('#resume').disabled = !canAct || fault !== 'none';
   $('#unlock').hidden = fault === 'none';
@@ -481,61 +697,84 @@ function renderRequest(zone) {
   const form = $(`.irrigation-form[data-key="${CSS.escape(String(zone))}"]`);
   if (!form) return;
   const item = tracked.get(zone);
-  const pending = !!item && !item.finished;
-  form.querySelectorAll('[name="dose"], .quick-dose, button[type="submit"]').forEach(input => { input.disabled = pending; });
-  $('.retry', form).hidden = !item?.retry || !mayRetry(item);
-  feedback($('.request-feedback', form), item?.message ?? '', item?.tone);
+  const pending = blockNewRequest(item) || form.dataset.issuing === 'true';
+  form.querySelectorAll('[name="dose"], .quick-dose').forEach(input => { input.disabled = pending; });
+  $('button[type="submit"]', form).disabled = !stateLive || pending || form.dataset.previewReady !== 'true';
+  $('.retry', form).hidden = !stateLive || !item?.retry || !mayRetry(item);
+  $('.acknowledge', form).hidden = !item?.unknown || !item.finished || item.acknowledged;
+  let message = '';
+  let tone = 'neutral';
+  if (item?.sending) message = '正在提交本次操作…';
+  else if (item?.unknown && !item.acknowledged) { message = unknownRequest; tone = 'warn'; }
+  else if (item?.unknown) message = '上次操作结果未确认，已由你核对。';
+  else if (item?.stage === 'ended') {
+    message = '上次灌溉结果 · ' + (resultNames[item.result] ?? '结果未知');
+    if (item.body.groupId && item.result !== 'completed') message += '。剩余分区已取消，请查看灌溉记录。';
+  } else if (item?.stage === 'accepted') message = '设备已收到本次操作，等待执行。';
+  else if (item?.stage === 'in_progress') message = '正在处理本次灌溉，请稍后。';
+  else if (item?.rejection && (Date.now() < item.feedbackUntil ||
+           (item.rejection === 'save_failed' && irrigation?.runtimeSaveFailed))) {
+    message = '上次操作未执行 · ' + explain({ message: item.rejection });
+  }
+  feedback($('.request-feedback', form), message, tone);
+}
+
+function blockNewRequest(item) {
+  return !!item && (!item.finished || (item.unknown && !item.acknowledged));
 }
 
 function applyReceipt(item, receipt) {
+  item.stage = receipt.stage;
+  item.result = receipt.result;
   item.retry = false;
   item.finished = receipt.stage === 'ended';
-  item.message = item.finished ? `结算结果 · ${resultNames[receipt.result] ?? '未知'}`
-    : receipt.stage === 'accepted' ? '请求已受理，等待执行与结算。' : '正在执行或结算。';
-  item.tone = receipt.result === 'failed' || receipt.result === 'unknown' ? 'warn' : 'ok';
-  if (item.finished && item.body.groupId && receipt.result !== 'completed') {
-    item.message += receipt.result === 'stopped' ? '。已取消未运行的成员。' :
-      '。分组未执行完毕，已取消剩余成员。请查看已有灌溉记录。';
-  }
+  item.unknown = item.finished && receipt.result === 'unknown';
+  item.rejection = null;
 }
 
-async function sendRequest(zone, item) {
+async function sendRequest(zone, item, retryOnly = false) {
   item.retry = false;
   item.sending = true;
   rememberRequests();
   renderRequest(zone);
   try {
-    applyReceipt(item, await api('/irrigation/requests', 'POST', item.body));
+    applyReceipt(item, await api('/irrigation/requests', retryOnly ? 'PUT' : 'POST', item.body));
   } catch (error) {
     item.retry = !error.status;
     item.finished = !item.retry;
-    item.message = item.retry ? '未确认服务是否受理。可查询状态或使用原参数重试。' : explain(error);
-    item.tone = item.retry ? 'warn' : 'error';
+    item.unknown = item.retry || error.message === 'request_expired';
+    if (!item.unknown) {
+      item.rejection = error.message;
+      item.feedbackUntil = Date.now() + 10000;
+    }
   } finally {
     item.sending = false;
     rememberRequests();
     renderRequest(zone);
+    queueStatus();
   }
 }
 
 async function observeRequests() {
-  await Promise.all([...tracked].map(async ([zone, item]) => {
-    if (item.finished || item.sending || item.checking) return;
+  if (document.hidden) return;
+  const now = Date.now();
+  const pending = [...tracked].filter(([, item]) => !item.finished && !item.sending && !item.checking &&
+    now - (item.lastChecked ?? 0) >= 1600).sort(([, a], [, b]) => (a.lastChecked ?? 0) - (b.lastChecked ?? 0));
+  await Promise.all(pending.slice(0, 2).map(async ([zone, item]) => {
     item.checking = true;
+    item.lastChecked = Date.now();
     try {
-      const receipt = await api('/irrigation/requests?requestId=' + item.body.requestId);
-      if (!item.sending) applyReceipt(item, receipt);
+      const receipt = await api('/irrigation/requests?requestId=' + encodeURIComponent(item.body.requestId));
+      if (tracked.get(zone) === item && !item.sending) applyReceipt(item, receipt);
     } catch (error) {
-      if (item.sending) return;
+      if (tracked.get(zone) !== item || item.sending) return;
       if (!mayRetry(item) && error.status === 404) {
         item.finished = true;
         item.retry = false;
-        item.message = '无法再次查询原请求，请通过历史核对后再决定是否提交。';
-        item.tone = 'warn';
+        item.unknown = true;
       } else if (error.status === 404) {
         item.retry = true;
-        item.message = '未查询到原请求。可使用原编号及剂量重试。';
-        item.tone = 'warn';
+        item.unknown = true;
       }
     } finally {
       item.checking = false;
@@ -576,8 +815,8 @@ function offsetText(offset) {
 }
 
 async function settingsPage(version) {
-  const [settings, diagnostics, device] = await Promise.all([
-    api('/settings').catch(error => ({ error })), api('/diagnostics'), api('/status'),
+  const [settings, device, defaults] = await Promise.all([
+    api('/settings').catch(error => ({ error })), status ?? api('/status'), api('/settings/defaults'),
   ]);
   if (version !== pageVersion) return;
   const monitored = settings.error ? `<p class="description">${safe(explain(settings.error))}</p>` :
@@ -601,22 +840,33 @@ async function settingsPage(version) {
         <label>结束（可填 24:00）<input name="end" required inputmode="numeric" placeholder="23:00" value="${minuteToText(settings.autoEndMinute)}"></label>
         </div><p class="description">时段影响定时及智能灌溉。手动灌溉和监测可全天使用。</p></section>
       <div class="actions"><button>保存系统设置</button></div><p class="feedback" role="status" hidden></p>`;
-  const degraded = diagnostics.configurationStorage !== 'loaded' || diagnostics.runtimeStorage !== 'loaded' ||
-    diagnostics.runtimeSaveFailed || diagnostics.irrigationHistoryWriteFailed || diagnostics.monitoringHistoryWriteFailed ||
-    diagnostics.historyMounted === false;
   page.innerHTML = heading(titles.settings, '调整监测、时区和自动灌溉时段。') +
     `<form class="grid settings-grid" id="system-form">${monitored}</form>
-      <details class="card section device-diagnostics"><summary>设备诊断 · ${degraded ? '有项目需要检查' : '状态正常'}</summary>
-      <dl>
-      ${detail('服务状态', enumText(bootNames, device.bootStatus))}
-      ${detail('配置存储', diagnostics.configurationStorage === 'loaded' ? '已加载' : '不可用')}
-      ${detail('灌溉账本', diagnostics.runtimeStorage === 'loaded' ? '已加载' : '不可用')}
-      ${detail('账本保存', diagnostics.runtimeSaveFailed ? '出现错误' : '无错误')}
-      ${diagnostics.historyMounted == null ? '' : detail('历史存储', diagnostics.historyMounted ? '已挂载' : '不可用')}
-      ${detail('灌溉历史写入', diagnostics.irrigationHistoryWriteFailed ? '出现错误' : '无错误')}
-      ${detail('监测历史写入', diagnostics.monitoringHistoryWriteFailed ? '出现错误' : '无错误')}
-      </dl></details>`;
+      <details class="card section device-diagnostics"><summary>设备诊断</summary><div></div></details>`;
+  const diagnosticPanel = $('.device-diagnostics');
+  diagnosticPanel.addEventListener('toggle', async () => {
+    if (!diagnosticPanel.open || document.hidden || diagnosticPanel.dataset.loading) return;
+    const content = $('div', diagnosticPanel);
+    content.textContent = '正在读取设备诊断…';
+    diagnosticPanel.dataset.loading = 'true';
+    try {
+      const diagnostics = await api('/diagnostics');
+      if (version !== pageVersion || !diagnosticPanel.open) return;
+      content.innerHTML = `<dl>${detail('服务状态', enumText(bootNames, (status ?? device).bootStatus))}
+        ${detail('配置存储', diagnostics.configurationStorage === 'loaded' ? '已加载' : '不可用')}
+        ${detail('灌溉账本', diagnostics.runtimeStorage === 'loaded' ? '已加载' : '不可用')}
+        ${detail('账本保存', diagnostics.runtimeSaveFailed ? '出现错误' : '无错误')}
+        ${diagnostics.historyMounted == null ? '' : detail('历史存储', diagnostics.historyMounted ? '已挂载' : '不可用')}
+        ${detail('灌溉历史写入', diagnostics.irrigationHistoryWriteFailed ? '出现错误' : '无错误')}
+        ${detail('监测历史写入', diagnostics.monitoringHistoryWriteFailed ? '出现错误' : '无错误')}</dl>`;
+    } catch (error) {
+      content.textContent = explain(error);
+    } finally {
+      delete diagnosticPanel.dataset.loading;
+    }
+  });
   const system = $('#system-form');
+  if (!settings.error) wireSettingsDefaults(system, settings, defaults.settings, version);
   system.addEventListener('submit', event => {
     event.preventDefault();
     const data = new FormData(system);
@@ -632,7 +882,8 @@ async function settingsPage(version) {
       utcOffsetMinutes, autoWindowEnabled: data.has('window'), autoStartMinute: timeToMinute(data.get('start')),
       autoEndMinute: timeToMinute(data.get('end')) }, '系统设置已保存。', () => {
       $('dd', system).textContent = offsetText(utcOffsetMinutes);
-      void pollStatus();
+      system.dispatchEvent(new Event('settings-saved'));
+      queueStatus();
     });
   });
   if (device.mode === 'simulation') {
@@ -641,6 +892,76 @@ async function settingsPage(version) {
   } else {
     renderDeviceNetwork(device);
   }
+}
+
+function wireSettingsDefaults(form, original, defaults, version) {
+  let saved = original;
+  let reads = 0;
+  const minutes = v => minuteToText(v);
+  const fields = {
+    sampleIntervalMs: ['sample', v => v / 1000],
+    dashboardRefreshMs: ['refresh', v => v / 1000],
+    historySampleIntervalMs: ['history', v => v / 1000],
+    utcOffsetMinutes: ['offset', v => offsetText(v).slice(3).replace('−', '-')],
+    autoWindowEnabled: ['window', v => v],
+    autoStartMinute: ['start', minutes],
+    autoEndMinute: ['end', minutes],
+  };
+  const categories = {
+    monitoring: ['sampleIntervalMs', 'dashboardRefreshMs', 'historySampleIntervalMs'],
+    time: ['utcOffsetMinutes'],
+    autoWindow: ['autoWindowEnabled', 'autoStartMinute', 'autoEndMinute'],
+  };
+  for (const [field, [name]] of Object.entries(fields)) {
+    const label = form.elements[name].closest('label');
+    const holder = document.createElement('div');
+    label.before(holder);
+    holder.append(label);
+    holder.insertAdjacentHTML('beforeend', restoreButton(field, saved[field], defaults[field]));
+  }
+  for (const [category, keys] of Object.entries(categories)) {
+    const parent = form.elements[fields[keys[0]][0]].closest('section');
+    parent.insertAdjacentHTML('beforeend', restoreButton(category, keys.every(key => saved[key] === defaults[key]), true));
+  }
+  const output = $('.feedback', form);
+  const refresh = async (selected, changed) => {
+    const reading = ++reads;
+    const latest = await api('/settings');
+    if (reading !== reads || version !== pageVersion) return;
+    for (const [key, [name, format]] of Object.entries(fields)) {
+      const input = form.elements[name];
+      const checkbox = input.type === 'checkbox';
+      const prior = checkbox ? input.checked : input.value;
+      const normalize = value => checkbox ? value : String(value);
+      if (selected.has(key) || prior === normalize(format(saved[key]))) {
+        if (checkbox) input.checked = format(latest[key]);
+        else input.value = format(latest[key]);
+      }
+    }
+    saved = latest;
+    $('dd', form).textContent = offsetText(latest.utcOffsetMinutes);
+    for (const button of form.querySelectorAll('[data-restore]')) {
+      const target = button.dataset.restore;
+      button.disabled = (categories[target] ?? [target]).every(key => saved[key] === defaults[key]);
+    }
+    if (changed) temporaryFeedback(output, '已恢复所选系统默认值。');
+  };
+  form.addEventListener('click', async event => {
+    const button = event.target.closest('[data-restore]');
+    if (!button || !button.isConnected) return;
+    const target = button.dataset.restore;
+    try {
+      await confirmDefaults(managementActions(), { target }, (preview, changed) =>
+        refresh(new Set(preview.changes.map(change => change.field)), changed));
+    } catch (error) {
+      if (version === pageVersion) feedback(output, explain(error), 'error');
+    }
+  });
+  const sync = () => refresh(new Set(), false).catch(error => {
+    if (version === pageVersion && error.status) temporaryFeedback(output, explain(error), 'error');
+  });
+  form.addEventListener('settings-saved', sync);
+  form.addEventListener('settings-refresh', sync);
 }
 
 function renderDeviceNetwork(device) {
@@ -661,21 +982,30 @@ function renderDeviceNetwork(device) {
 }
 
 async function saveForm(form, path, body, success, after) {
-  const button = $('button', form);
+  if (!stateLive) {
+    feedback($('.feedback', form), '设备状态尚未同步，请恢复连接后再试。', 'warn');
+    return;
+  }
+  const button = $('button[type="submit"], button:not([type])', form);
   button.disabled = true;
   try {
     await api(path, 'PUT', body);
-    feedback($('.feedback', form), success);
-    after?.();
+    temporaryFeedback($('.feedback', form), success);
+    await after?.();
   } catch (error) {
-    feedback($('.feedback', form), explain(error), 'error');
+    if (!error.status || error.message === 'save_failed' || error.status === 422) {
+      feedback($('.feedback', form), explain(error), 'error');
+    } else temporaryFeedback($('.feedback', form), explain(error), 'error');
   } finally {
     button.disabled = false;
+    queueStatus();
   }
 }
 
 async function navigate() {
-  clearTimeout(refreshTimer);
+  irrigationView = null;
+  plantMonitor = null;
+  statusRevision++;
   const [requested, selected] = location.hash.slice(1).split('/');
   route = Object.hasOwn(titles, requested) ? requested : 'home';
   const version = ++pageVersion;
@@ -684,26 +1014,46 @@ async function navigate() {
     else link.removeAttribute('aria-current');
   }
   if (route === 'home') {
+    homeCheckedAt = -Infinity;
+    recentNeedsRefresh = true;
     home();
-    void refreshMonitoring(version);
     return;
   }
   page.innerHTML = heading(titles[route], '正在读取服务数据…');
   try {
+    if (route !== 'history' && !renderManagement) {
+      ({ renderManagement, refreshPlantReadings, refreshIrrigationCards, minuteToText, timeToMinute,
+        confirmDefaults, restoreButton } = await import('./management.js'));
+    }
+    if (version !== pageVersion) return;
     if (route === 'settings') {
       await settingsPage(version);
     } else {
       if (route === 'history') {
-        zones = await api('/zones').catch(() => []);
-        if (version === pageVersion) await historyPage(version);
+        const configuredZones = await api('/zones?view=summary').catch(() => []);
+        if (version === pageVersion) {
+          zones = configuredZones;
+          await historyPage(version);
+        }
         return;
       }
-      const [configuredPlants, configuredZones, sensors, pumps, groups, capabilities, monitoring] = await Promise.all(
-        ['/plants', '/zones', '/sensors', '/pumps', '/groups', '/capabilities', '/monitoring/latest'].map(path => api(path)));
+      const tab = route === 'plants' ? 'plants' : Object.hasOwn(irrigationTabs, selected) ? selected : 'manual';
+      const summary = '/zones?view=summary';
+      const paths = {
+        plants: { plants: '/plants', zones: summary, sensors: '/sensors', capabilities: '/capabilities', monitoring: '/monitoring/latest' },
+        manual: { plants: '/plants', zones: '/zones' },
+        groups: { plants: '/plants', zones: '/zones', groups: '/groups' },
+        pumps: { zones: summary, pumps: '/pumps', capabilities: '/capabilities' },
+        zones: { plants: '/plants', zones: '/zones?view=automation', sensors: '/sensors', pumps: '/pumps',
+          monitoring: '/monitoring/latest', defaults: '/settings/defaults', recent: '/history/irrigation?latestPerZone=1' },
+      };
+      const data = Object.fromEntries(await Promise.all(Object.entries(paths[tab]).map(async ([key, path]) => [
+        key, key === 'recent' ? await api(path).catch(() => null) : await api(path),
+      ])));
       if (version !== pageVersion) return;
-      plants = configuredPlants;
-      zones = configuredZones;
-      const data = { plants, zones, sensors, pumps, groups, capabilities, monitoring };
+      plants = data.plants ?? [];
+      zones = data.zones;
+      data.irrigation = irrigation;
       if (route === 'plants') renderPlants(data, selected, version);
       else irrigationPage(selected, data);
     }
@@ -716,33 +1066,44 @@ async function navigate() {
   }
 }
 
-function stopMessage(message, tone) {
-  feedback($('#global-feedback'), message, tone);
-  feedback($('.modal-stop-feedback'), message, tone);
+function stopMessage(message, tone, temporary = false) {
+  const render = temporary ? temporaryFeedback : feedback;
+  render($('#global-feedback'), message, tone);
+  for (const output of document.querySelectorAll('.modal-stop-feedback')) render(output, message, tone);
 }
 
 async function stopAll() {
-  if (stopPending || stopSubmitting) return;
+  if (stopSubmitting) return;
+  const prior = stopPending;
   stopSubmitting = true;
-  const button = $('#stop-all');
-  button.disabled = true;
-  $('.modal-stop').disabled = true;
+  for (const button of document.querySelectorAll('#stop-all,.modal-stop')) button.disabled = true;
+  markStopPending(true);
+  statusRevision++;
   stopMessage('正在提交停止请求。');
   try {
     await api('/irrigation/stop', 'POST', {});
-    stopPending = true;
     stopMessage('停止请求已提交，正在确认停止和自动暂停状态。');
-    void pollStatus();
   } catch (error) {
-    button.disabled = false;
-    $('.modal-stop').disabled = false;
+    if (error.status) markStopPending(prior);
     stopMessage(error.status ? explain(error) : '连接中断，停止状态未知。请确认服务状态或重试停止。', 'error');
   } finally {
     stopSubmitting = false;
+    for (const button of document.querySelectorAll('#stop-all,.modal-stop')) button.disabled = false;
+    queueStatus();
   }
 }
 $('#stop-all').addEventListener('click', stopAll);
-$('.modal-stop').addEventListener('click', stopAll);
-window.addEventListener('hashchange', () => { void navigate(); void pollStatus(); });
-void navigate();
-void pollStatus();
+for (const button of document.querySelectorAll('.modal-stop')) button.addEventListener('click', stopAll);
+window.addEventListener('hashchange', () => { void navigate().then(queueStatus); });
+window.addEventListener('online', queueStatus);
+window.addEventListener('offline', () => { statusRevision++; connectionLost(); });
+window.addEventListener('pageshow', queueStatus);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    statusRevision++;
+    clearTimeout(statusTimer);
+    connectionLost('页面暂停更新，返回后将同步设备状态。');
+  } else queueStatus();
+});
+if (stopPending) stopMessage('上次停止结果仍待设备确认。', 'warn');
+void navigate().then(queueStatus);

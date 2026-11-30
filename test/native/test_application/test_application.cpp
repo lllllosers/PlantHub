@@ -66,13 +66,15 @@ void test_device_web_rejects_delivery_but_allows_preparation_and_priority_stop()
     config.soilSensors[0].calibration.reset();
     device.pump.outputEnabled = false;
     device.configure(config);
+    web::RequestTickets tickets{[next = RequestId{122}]() mutable { return ++next; }};
     const web::ApiContext context{device.app, device.clock, device.app.capabilities(),
-        {true, {}, {}}, {"device", "unavailable", "online", "192.0.2.1", "none", {}, {}, true},
-        [](auto, auto, bool) -> std::optional<web::HistoryPage> { return web::HistoryPage{}; }};
+        {true}, {"device", "unavailable", "online", "192.0.2.1", "none", {}, {}, true},
+        [](auto, auto, bool) -> std::optional<web::HistoryPage> { return web::HistoryPage{}; }, &tickets};
     const auto raw = web::handleApi({"GET", "/api/v1/sensors/1/sample", ""}, context);
     TEST_ASSERT_EQUAL(200, raw.status);
     TEST_ASSERT_NOT_EQUAL(std::string::npos, raw.body.find("\"captureEligible\":true"));
     TEST_ASSERT_NOT_EQUAL(std::string::npos, raw.body.find("\"status\":\"uncalibrated\""));
+    TEST_ASSERT_TRUE(tickets.issue(device.clock.ms) == 123);
     const auto manual = web::handleApi({"POST", "/api/v1/irrigation/requests",
         R"({"requestId":"123","zoneId":1,"targetVolumeMl":10})"}, context);
     TEST_ASSERT_EQUAL(503, manual.status);
@@ -99,10 +101,12 @@ void test_device_web_refuses_pump_requests_until_initialized_and_reports_failure
     device.pump.verified = false;
     device.pump.outputEnabled = false;
     device.irrigation().stopAll();
+    web::RequestTickets tickets{[next = RequestId{122}]() mutable { return ++next; }};
     const web::ApiContext context{device.app, device.clock, device.app.capabilities(),
-        {false, {}, {}}, {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}};
+        {false}, {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}, &tickets};
     const web::Request start{"POST", "/api/v1/irrigation/requests",
         R"({"requestId":"123","zoneId":1,"targetVolumeMl":10})"};
+    TEST_ASSERT_TRUE(tickets.issue(device.clock.ms));
     TEST_ASSERT_EQUAL(503, web::handleApi(start, context).status);
     expect(BootStatus::WaitingForPumps, device.irrigation());
     TEST_ASSERT_FALSE(device.irrigation().idleForMaintenance());
@@ -114,7 +118,9 @@ void test_device_web_refuses_pump_requests_until_initialized_and_reports_failure
     const auto status = web::handleApi({"GET", "/api/v1/status", ""}, context);
     TEST_ASSERT_EQUAL(200, status.status);
     TEST_ASSERT_NOT_EQUAL(std::string::npos, status.body.find("\"bootStatus\":\"pump_unavailable\""));
-    TEST_ASSERT_EQUAL(503, web::handleApi(start, context).status);
+    TEST_ASSERT_TRUE(tickets.issue(device.clock.ms) == 124);
+    TEST_ASSERT_EQUAL(503, web::handleApi({"POST", "/api/v1/irrigation/requests",
+        R"({"requestId":"124","zoneId":1,"targetVolumeMl":10})"}, context).status);
     TEST_ASSERT_EQUAL(0, device.runtime.reads);
     TEST_ASSERT_TRUE(device.pump.permits.empty());
 }
@@ -141,11 +147,14 @@ void test_device_boot_pause_blocks_saved_automatic_rules_but_allows_web_manual_d
     TEST_ASSERT_TRUE(device.pump.permits.empty());
     TEST_ASSERT_TRUE(reboot.irrigation().idleForMaintenance());
 
+    web::RequestTickets tickets{[next = RequestId{122}]() mutable { return ++next; }};
     const web::ApiContext context{reboot, device.clock, reboot.capabilities(),
-        {true, {}, {}}, {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}};
+        {true}, {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}, &tickets};
     TEST_ASSERT_EQUAL(200, web::handleApi({"GET", "/api/v1/zones", ""}, context).status);
+    TEST_ASSERT_TRUE(tickets.issue(device.clock.ms) == 123);
     TEST_ASSERT_EQUAL(422, web::handleApi({"POST", "/api/v1/irrigation/requests",
         R"({"requestId":"123","zoneId":1,"targetVolumeMl":51})"}, context).status);
+    TEST_ASSERT_TRUE(tickets.issue(device.clock.ms) == 124);
     TEST_ASSERT_EQUAL(202, web::handleApi({"POST", "/api/v1/irrigation/requests",
         R"({"requestId":"124","zoneId":1,"targetVolumeMl":10})"}, context).status);
     TEST_ASSERT_FALSE(reboot.irrigation().idleForMaintenance());
@@ -636,40 +645,40 @@ void test_pause_resume_and_fault_clear_require_durable_state_and_off_confirmatio
 void test_receipt_capacity_age_starts_at_reliable_end_and_purge_must_persist() {
     Rig device;
     device.configure();
-    for (RequestId id = 1; id < 8; ++id) {
+    for (RequestId id = 1; id < CriticalState::maxManualReceipts; ++id) {
         expect(Rejection::None, device.irrigation().requestManual(id, {1, 10}));
         device.irrigation().stopAll();
         device.tick(4);
     }
-    expect(Rejection::None, device.irrigation().requestManual(8, {1, 10}));
+    expect(Rejection::None, device.irrigation().requestManual(64, {1, 10}));
     device.irrigation().stopAll();
     device.runtime.automatic = false;
     device.tick();
     device.advance(60'000);
     device.runtime.automatic = true;
     device.tick(4);
-    expect(Rejection::Capacity, device.irrigation().requestManual(9, {1, 10}));
-    expect(Rejection::Duplicate, device.irrigation().requestManual(8, {1, 10}));
-    device.advance(540'000, 2);
-    expect(Rejection::Capacity, device.irrigation().requestManual(9, {1, 10}));
+    expect(Rejection::Capacity, device.irrigation().requestManual(65, {1, 10}));
+    expect(Rejection::Duplicate, device.irrigation().requestManual(64, {1, 10}));
+    device.advance(239'999, 2);
+    expect(Rejection::Capacity, device.irrigation().requestManual(65, {1, 10}));
 
     device.clock.ms -= 2'000;
     device.tick(3);
-    TEST_ASSERT_EQUAL_UINT32(8, device.runtime.stored.snapshot->critical.manualReceipts.size());
+    TEST_ASSERT_EQUAL_UINT32(64, device.runtime.stored.snapshot->critical.manualReceipts.size());
     device.runtime.automatic = false;
     device.advance(2'001);
     TEST_ASSERT_EQUAL_UINT32(1, device.runtime.inProgress->second.critical.manualReceipts.size());
-    expect(Rejection::CriticalState, device.irrigation().requestManual(9, {1, 10}));
+    expect(Rejection::CriticalState, device.irrigation().requestManual(65, {1, 10}));
     device.runtime.complete(false);
     device.tick();
-    expect(Rejection::SaveFailed, device.irrigation().requestManual(9, {1, 10}));
-    expect(Rejection::Duplicate, device.irrigation().requestManual(8, {1, 10}));
-    expect(Rejection::RequestConflict, device.irrigation().requestManual(8, {1, 20}));
-    TEST_ASSERT_EQUAL_UINT32(8, device.runtime.stored.snapshot->critical.manualReceipts.size());
+    expect(Rejection::SaveFailed, device.irrigation().requestManual(65, {1, 10}));
+    expect(Rejection::Duplicate, device.irrigation().requestManual(64, {1, 10}));
+    expect(Rejection::RequestConflict, device.irrigation().requestManual(64, {1, 20}));
+    TEST_ASSERT_EQUAL_UINT32(64, device.runtime.stored.snapshot->critical.manualReceipts.size());
     device.runtime.automatic = true;
     device.advance(1'000, 4);
-    expect(Rejection::Duplicate, device.irrigation().requestManual(8, {1, 10}));
-    expect(Rejection::None, device.irrigation().requestManual(9, {1, 10}));
+    expect(Rejection::Duplicate, device.irrigation().requestManual(64, {1, 10}));
+    expect(Rejection::None, device.irrigation().requestManual(65, {1, 10}));
 }
 
 void test_reboot_preserves_receipts_when_saved_time_is_ahead() {
@@ -697,6 +706,179 @@ void test_reboot_preserves_receipts_when_saved_time_is_ahead() {
     reboot.tick();
     reboot.tick();
     expect(Rejection::None, reboot.irrigation().requestManual(1, {1, 10}));
+}
+
+void test_device_ticket_expiry_and_replay_after_durable_purge() {
+    Rig device;
+    auto config = twoPlants();
+    config.pumps[1].flowMlPerMin = 1704;
+    config.pumps[1].minDurationMs = 1000;
+    config.pumps[1].maxDurationMs = 10000;
+    config.zones[1].rule.singleLimitMl = 300;
+    config.zones[1].rule.dailyLimitMl = 310;
+    device.configure(config);
+    web::RequestTickets tickets{[next = RequestId{90}]() mutable { return ++next; }};
+    const web::ApiContext context{device.app, device.clock, device.app.capabilities(), {true},
+        {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}, &tickets};
+    auto call = [&](const char* method, const char* path, const char* body = "") {
+        return web::handleApi({method, path, body}, context);
+    };
+    TEST_ASSERT_EQUAL(422, call("POST", "/api/v1/irrigation/preview",
+        R"({"zoneId":2,"targetVolumeMl":20})").status);
+    const auto preview = call("POST", "/api/v1/irrigation/preview", R"({"zoneId":2,"targetVolumeMl":284})");
+    TEST_ASSERT_EQUAL(200, preview.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, preview.body.find("\"plannedDurationMs\":10000"));
+    TEST_ASSERT_EQUAL(422, call("POST", "/api/v1/irrigation/preview",
+        R"({"zoneId":2,"targetVolumeMl":285})").status);
+    const auto zone = call("GET", "/api/v1/zones/2");
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, zone.body.find("\"quickDosesMl\":[30,50,100]"));
+    constexpr auto path = "/api/v1/irrigation/requests";
+    constexpr auto first = R"({"requestId":"91","zoneId":2,"targetVolumeMl":284})";
+    TEST_ASSERT_EQUAL(409, call("POST", path, first).status);
+    TEST_ASSERT_EQUAL(201, call("POST", "/api/v1/irrigation/tickets", "{}").status);
+    TEST_ASSERT_EQUAL(409, call("PUT", path, first).status);
+    TEST_ASSERT_EQUAL(202, call("POST", path, first).status);
+    TEST_ASSERT_EQUAL(200, call("PUT", path, first).status);
+    TEST_ASSERT_EQUAL(409, call("PUT", path, R"({"requestId":"91","zoneId":2,"targetVolumeMl":50})").status);
+    device.tick(3);
+    device.finishPlanned();
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT32(1, device.history.irrigation.size());
+    const auto noDose = call("GET", "/api/v1/zones/2");
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, noDose.body.find("\"quickDosesMl\":[]"));
+    device.advance(299'999, 4);
+    TEST_ASSERT_EQUAL(200, call("PUT", path, first).status);
+    device.advance(2, 4);
+    TEST_ASSERT_EQUAL(409, call("PUT", path, first).status);
+    TEST_ASSERT_EQUAL(409, call("POST", path, first).status);
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT32(1, device.history.irrigation.size());
+    TEST_ASSERT_EQUAL_UINT64(1, device.engine().state().lastExecutionId);
+    TEST_ASSERT_EQUAL_UINT32(284, device.engine().state().usage.back().usedMl);
+    TEST_ASSERT_TRUE(tickets.issue(device.clock.ms) == 92);
+    device.advance(15'000);
+    TEST_ASSERT_FALSE(tickets.consume(92, device.clock.ms));
+}
+
+void test_reboot_uses_confirmed_end_utc_without_aging_recovered_incomplete_request() {
+    Rig device;
+    device.configure();
+    device.advance(61'000);
+    expect(Rejection::None, device.irrigation().requestManual(11, {1, 10}));
+    device.tick(3);
+    device.finishPlanned();
+    const auto end = device.runtime.stored.snapshot->receiptRetention.front().reliableEndUtc;
+    TEST_ASSERT_TRUE(end.has_value());
+    expect(Rejection::None, device.irrigation().requestManual(12, {2, 10}));
+    device.tick(2);
+    TEST_ASSERT_TRUE(device.runtime.stored.snapshot->critical.pending.has_value());
+
+    TestClock clock;
+    clock.epoch = *end + 310;
+    TestSensors sensors(clock);
+    TestPump off(device.runtime);
+    IrrigationScheduler reboot(channels(), clock, sensors, off, device.configs, device.runtime, device.history);
+    auto& runtime = reboot.irrigation();
+    runtime.confirmReceiptUtc(clock.now());
+    for (unsigned tick = 0; tick < 6; ++tick) reboot.tick();
+    clock.ms += 59'999;
+    reboot.tick();
+    TEST_ASSERT_EQUAL_UINT32(2, device.runtime.stored.snapshot->critical.manualReceipts.size());
+    clock.ms++;
+    for (unsigned tick = 0; tick < 5; ++tick) reboot.tick();
+    const auto& persisted = device.runtime.stored.snapshot->critical;
+    TEST_ASSERT_EQUAL_UINT32(1, persisted.manualReceipts.size());
+    TEST_ASSERT_EQUAL_UINT64(12, persisted.manualReceipts.front().requestId);
+    TEST_ASSERT_EQUAL_UINT64(2, persisted.lastExecutionId);
+    TEST_ASSERT_EQUAL_UINT32(2, device.history.irrigation.size());
+}
+
+void test_full_receipt_capacity_allows_sixty_four_reliably_settled_runs() {
+    Rig device;
+    auto config = twoPlants();
+    config.zones[0].rule.dailyLimitMl = 1000;
+    device.configure(config);
+    for (RequestId id = 1; id <= CriticalState::maxManualReceipts; ++id) {
+        expect(Rejection::None, device.irrigation().requestManual(id, {1, 10}));
+        device.tick(3);
+        device.finishPlanned();
+    }
+    const auto& before = device.runtime.stored.snapshot->critical;
+    TEST_ASSERT_EQUAL_UINT32(64, before.manualReceipts.size());
+    TEST_ASSERT_EQUAL_UINT32(64, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT32(64, device.history.irrigation.size());
+    TEST_ASSERT_EQUAL_UINT32(640, before.usage.front().usedMl);
+    expect(Rejection::Capacity, device.irrigation().requestManual(65, {1, 10}));
+    TEST_ASSERT_FALSE(device.engine().state().pending.has_value());
+    TEST_ASSERT_EQUAL_UINT64(64, device.engine().state().lastExecutionId);
+    TEST_ASSERT_EQUAL_UINT32(64, device.pump.permits.size());
+}
+
+void test_restore_defaults_requires_idle_durable_pause_and_keeps_other_saved_data() {
+    Rig device;
+    // 先在两个时区的同一自然日建立账本，保持测试只验证恢复事务。
+    device.clock.epoch = referenceDay + 3 * 3'600;
+    auto config = twoPlants();
+    config.sampleIntervalMs = 2000;
+    config.dashboardRefreshMs = 7000;
+    config.historySampleIntervalMs = 8000;
+    config.utcOffsetMinutes = 0;
+    config.autoIrrigationWindow = {false, 60, 120};
+    config.zones[0].rule.consecutiveLowReadings = 7;
+    device.configure(config);
+    const web::ApiContext context{device.app, device.clock, device.app.capabilities(), {true},
+        {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}};
+    auto restore = [&](const char* body) {
+        return web::handleApi({"POST", "/api/v1/settings/restore", body}, context);
+    };
+    auto current = [&]() -> const SystemConfig& { return device.app.configuration().current()->config; };
+    const auto writes = device.configs.writes;
+    TEST_ASSERT_EQUAL(200, restore(R"({"target":"monitoring"})").status);
+    TEST_ASSERT_EQUAL(writes, device.configs.writes);
+    TEST_ASSERT_EQUAL(422, restore(R"({"target":"autoStartMinute","expected":"[60]"})").status);
+    TEST_ASSERT_FALSE(device.irrigation().automaticPaused());
+    TEST_ASSERT_EQUAL(409, restore(R"({"target":"monitoring","expected":"[9999,7000,8000]"})").status);
+    TEST_ASSERT_EQUAL(writes, device.configs.writes);
+    expect(Rejection::None, device.irrigation().requestManual(600, {1, 10}));
+    TEST_ASSERT_EQUAL(409, restore(R"({"target":"monitoring","expected":"[2000,7000,8000]"})").status);
+    TEST_ASSERT_FALSE(device.irrigation().automaticPaused());
+    device.tick(3);
+    device.finishPlanned();
+    device.tick(4);
+
+    constexpr auto monitoring = R"({"target":"monitoring","expected":"[2000,7000,8000]"})";
+    TEST_ASSERT_EQUAL(202, restore(monitoring).status);
+    TEST_ASSERT_EQUAL(writes, device.configs.writes);
+    TEST_ASSERT_FALSE(device.irrigation().resumeAutomatic());
+    device.tick(4);
+    TEST_ASSERT_TRUE(device.runtime.stored.snapshot->critical.autoPaused);
+    TEST_ASSERT_FALSE(device.irrigation().resumeAutomatic());
+    device.configs.fail = true;
+    TEST_ASSERT_EQUAL(503, restore(monitoring).status);
+    TEST_ASSERT_EQUAL_UINT32(2000, current().sampleIntervalMs);
+    TEST_ASSERT_TRUE(device.irrigation().automaticPaused());
+    device.configs.fail = false;
+    TEST_ASSERT_EQUAL(200, restore(monitoring).status);
+    TEST_ASSERT_EQUAL_UINT32(SystemConfig{}.sampleIntervalMs, current().sampleIntervalMs);
+    TEST_ASSERT_EQUAL_UINT32(SystemConfig{}.dashboardRefreshMs, current().dashboardRefreshMs);
+    TEST_ASSERT_EQUAL_UINT32(SystemConfig{}.historySampleIntervalMs, current().historySampleIntervalMs);
+    TEST_ASSERT_EQUAL_INT(0, current().utcOffsetMinutes);
+    TEST_ASSERT_FALSE(current().autoIrrigationWindow.enabled);
+    TEST_ASSERT_EQUAL_UINT32(7, current().zones[0].rule.consecutiveLowReadings);
+    const auto afterMonitoring = device.configs.writes;
+    TEST_ASSERT_EQUAL(200, restore(R"({"target":"sampleIntervalMs","expected":"[300000]"})").status);
+    TEST_ASSERT_EQUAL(afterMonitoring, device.configs.writes);
+    TEST_ASSERT_EQUAL(200, restore(R"({"target":"consecutiveLowReadings","zoneId":1,"expected":"[7]"})").status);
+    TEST_ASSERT_EQUAL_UINT32(IrrigationRule{}.consecutiveLowReadings, current().zones[0].rule.consecutiveLowReadings);
+    TEST_ASSERT_EQUAL(200, restore(R"({"target":"time","expected":"[0]"})").status);
+    TEST_ASSERT_EQUAL(SystemConfig{}.utcOffsetMinutes, current().utcOffsetMinutes);
+    device.tick(4);
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT32(1, device.history.irrigation.size());
+    TEST_ASSERT_EQUAL_UINT32(10, device.engine().state().usage.front().usedMl);
+    TEST_ASSERT_EQUAL_UINT64(1, device.engine().state().lastExecutionId);
+    TEST_ASSERT_EQUAL_UINT64(600, device.engine().state().manualReceipts.front().requestId);
+    TEST_ASSERT_TRUE(device.irrigation().automaticPaused());
 }
 
 void test_initialization_waits_for_off_and_recovers_partial_first_use() {
@@ -820,7 +1002,7 @@ void test_history_failure_cannot_delay_stop_or_reverse_reliable_quota() {
     TEST_ASSERT_TRUE(device.irrigation().historyWriteFailed());
     TEST_ASSERT_EQUAL_UINT32(2, device.runtime.stored.snapshot->critical.usage[0].usedMl);
     device.clock.trusted = false;
-    device.advance(300'000);
+    device.advance(300'000, 3);
     TEST_ASSERT_TRUE(device.app.monitoring().historyWriteFailed());
     TEST_ASSERT_FALSE(device.app.monitoring().latest().air->sampledAtUtcSeconds.has_value());
     expect(Rejection::InvalidTime, device.irrigation().requestManual(22, {2, 10}));
@@ -853,6 +1035,10 @@ int main() {
     RUN_TEST(test_pause_resume_and_fault_clear_require_durable_state_and_off_confirmation);
     RUN_TEST(test_receipt_capacity_age_starts_at_reliable_end_and_purge_must_persist);
     RUN_TEST(test_reboot_preserves_receipts_when_saved_time_is_ahead);
+    RUN_TEST(test_device_ticket_expiry_and_replay_after_durable_purge);
+    RUN_TEST(test_reboot_uses_confirmed_end_utc_without_aging_recovered_incomplete_request);
+    RUN_TEST(test_full_receipt_capacity_allows_sixty_four_reliably_settled_runs);
+    RUN_TEST(test_restore_defaults_requires_idle_durable_pause_and_keeps_other_saved_data);
     RUN_TEST(test_initialization_waits_for_off_and_recovers_partial_first_use);
     RUN_TEST(test_bad_storage_locks_irrigation_and_does_not_erase_or_disable_monitoring);
     RUN_TEST(test_boot_rejects_a_config_snapshot_with_old_accounting_bindings);

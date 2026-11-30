@@ -169,20 +169,6 @@ std::optional<app::PumpEvent> HostPump::pollEvent() {
     return event;
 }
 
-std::optional<MonotonicMs> HostPump::remainingMs() const {
-    if (!stopAt_) {
-        return {};
-    }
-    const auto now = clock_.now().monotonicMs;
-    return now < *stopAt_ ? *stopAt_ - now : 0;
-}
-
-std::optional<double> HostPump::estimatedVolumeMl() const {
-    if (!active_) return {};
-    const auto elapsed = std::min(clock_.now().monotonicMs, *stopAt_) - active_->issuedAtMs;
-    return core::estimateVolumeMl(active_->plan.flowMlPerMin, static_cast<core::DurationMs>(elapsed));
-}
-
 HostStorage::HostStorage(const fs::path& directory, bool initialize)
     : config(directory / "config.bin"), runtime(directory / "runtime.bin"), history(directory / "history"),
       clockPath_(directory / "clock.utc") {

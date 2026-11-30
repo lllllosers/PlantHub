@@ -97,15 +97,15 @@ form.addEventListener('submit', async event => {
   try {
     await api('/network/provision', 'POST', Object.fromEntries(fields));
     password.value = '';
-    output.textContent = '请求已受理，正在等待设备连接家庭 Wi-Fi…';
+    output.textContent = '设备正在尝试连接家庭 Wi-Fi…';
     output.textContent = await checkConnection();
   } catch (error) {
     output.dataset.tone = 'error';
     output.textContent = {
       invalid_credentials: '请检查 Wi-Fi 名称与密码长度。',
       invalid_setup_code: '配网码错误或已失效，请核对串口。',
-      action_unavailable: '当前无法配网，请检查串口状态。',
-      connection_lost: '连接中断，无法确认是否受理。请先查看串口状态。',
+      action_unavailable: '设备暂时无法更改网络，请查看串口状态。',
+      connection_lost: '与设备热点的连接已断开，请从串口确认是否已连接家庭 Wi-Fi。',
     }[error.message] ?? '配网请求未能确认，请查看串口。';
   } finally {
     button.disabled = false;

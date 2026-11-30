@@ -1,4 +1,5 @@
 #include "Api.h"
+#include "platform/devices/RevBSensors.h"
 #include "web/JsonInput.h"
 
 #include <array>
@@ -149,11 +150,12 @@ Response Api::handle(const Request& request) {
         return {202, R"({"stage":"shutting_down"})"};
     }
     return web::handleApi(request, {scheduler_, clock_, scheduler_.capabilities(),
-        {pump_.allPumpsVerifiedOff(), pump_.remainingMs(), pump_.estimatedVolumeMl()},
+        {pump_.allPumpsVerifiedOff()},
         {"simulation", "windows", {}, {}, {}, GetCurrentProcessId(), clock_.rate(), {}},
         [this](auto before, auto limit, bool latest) -> std::optional<web::HistoryPage> {
             return web::HistoryPage{storage_.history.irrigationRows(before, limit, latest)};
-        }});
+        }, &requestTickets_, {platform::ads1115VoltsPerCount, platform::ads1115MinRaw, platform::ads1115MaxRaw,
+                              &board::soilAdcChannels, nullptr}});
 }
 
 }  // namespace planthub::simulator

@@ -5,7 +5,9 @@
 
 namespace planthub::platform {
 
-inline constexpr float ads1115VoltsPerCount = 4.096f / 32768.0f;
+inline constexpr double ads1115VoltsPerCount = 4.096 / 32768.0;
+inline constexpr core::AdcCount ads1115MinRaw = 0;
+inline constexpr core::AdcCount ads1115MaxRaw = 0x7ffe;
 
 // 与实际 Wire 适配共用命令、校验和采样时刻。仅由普通服务调用。
 template <typename Bus>
@@ -40,7 +42,7 @@ public:
                     return failed();
                 }
                 const auto raw = word(bytes.data());
-                if (raw >= 0x7fff) {
+                if (raw > ads1115MaxRaw) {
                     return application::SoilSample{captured, Acquisition::Invalid, {}};
                 }
                 return application::SoilSample{captured, Acquisition::Success, raw};

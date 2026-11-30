@@ -2,6 +2,7 @@
 
 #include "FrontendAssets.generated.h"
 #include "web/JsonInput.h"
+#include "platform/devices/RevBSensors.h"
 
 #include <ArduinoJson.h>
 #include <esp_random.h>
@@ -48,6 +49,15 @@ void clearSecret(std::string& text) {
 }
 
 }  // namespace
+
+DeviceWeb::DeviceWeb(application::IrrigationScheduler& scheduler, const Esp32Clock& clock, Esp32Network& network,
+                     const Esp32PumpController& pump, const LittleFsHistory& history)
+    : WebServer(80), scheduler_(scheduler), clock_(clock), network_(network), pump_(pump), history_(history),
+      requestTickets_([] {
+          core::RequestId id;
+          esp_fill_random(&id, sizeof(id));
+          return id;
+      }) {}
 
 void DeviceWeb::start() {
     input_.reserve(headerLimit + web::maxBody + 4);
@@ -230,11 +240,12 @@ void DeviceWeb::dispatch(const web::HttpInput& input) {
         const auto address = state.stationIPv4 ? IPAddress(state.stationIPv4->ip.addr).toString() : String();
         const bool hasUtc = clock_.now().utc.has_value();
         reply(web::handleApi(request, {scheduler_, clock_, scheduler_.capabilities(),
-            {pump_.allPumpsVerifiedOff(), {}, {}},
+            {pump_.allPumpsVerifiedOff()},
             {"device", hasUtc ? "sntp" : "unavailable", stationNames[static_cast<unsigned>(state.station)],
              {address.c_str(), address.length()}, issueNames[static_cast<unsigned>(state.issue)], {}, {},
              history_.mountError() == ESP_OK},
-            [this](auto before, auto limit, bool latest) { return readHistory(before, limit, latest); }}));
+            [this](auto before, auto limit, bool latest) { return readHistory(before, limit, latest); }, &requestTickets_,
+            {ads1115VoltsPerCount, ads1115MinRaw, ads1115MaxRaw, &board::soilAdcChannels, &board::pumpGpios}}));
         return;
     }
     if (request.method != "GET" || !asset(request.target, false, input.headers)) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "application/services/IrrigationScheduler.h"
+#include <array>
 #include <functional>
 #include <string_view>
 
@@ -20,8 +21,6 @@ struct Response {
 
 struct PumpView {
     bool verifiedOff;
-    std::optional<core::MonotonicMs> remainingMs;
-    std::optional<double> estimatedVolumeMl;
 };
 
 struct StatusView {
@@ -40,6 +39,31 @@ struct HistoryPage {
     bool limited = false;
 };
 
+struct HardwareView {
+    double soilVoltsPerCount = 0;
+    core::AdcCount soilMinRaw = 0;
+    core::AdcCount soilMaxRaw = 0;
+    const std::array<int, 2>* soilAdcInputs = nullptr;
+    const std::array<int, 2>* pumpGpios = nullptr;
+};
+
+class RequestTickets {
+public:
+    explicit RequestTickets(std::function<core::RequestId()> seed) : seed_(std::move(seed)) {}
+    std::optional<core::RequestId> issue(core::MonotonicMs now);
+    bool consume(core::RequestId id, core::MonotonicMs now);
+
+private:
+    struct Ticket {
+        core::RequestId id = 0;
+        core::MonotonicMs issued = 0;
+    };
+    void expire(core::MonotonicMs now);
+    std::array<Ticket, 16> tickets_{};
+    std::function<core::RequestId()> seed_;
+    core::MonotonicMs lastNow_ = 0;
+};
+
 struct ApiContext {
     application::IrrigationScheduler& scheduler;
     const application::Clock& clock;
@@ -47,6 +71,8 @@ struct ApiContext {
     PumpView pump;
     StatusView status;
     std::function<std::optional<HistoryPage>(std::optional<core::ExecutionId>, std::size_t, bool)> history;
+    RequestTickets* requestTickets = nullptr;
+    HardwareView hardware{};
 };
 
 Response handleApi(const Request& request, const ApiContext& context);
