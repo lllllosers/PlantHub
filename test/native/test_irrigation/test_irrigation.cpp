@@ -253,6 +253,75 @@ void test_clock_deadlines_and_snapshot_survive_calibration_and_wall_changes() {
     TEST_ASSERT_TRUE(state.fault == Fault::ExcessDelivery);
 }
 
+void test_measured_stop_uses_absolute_deadline_after_start_delay() {
+    auto config = configuration();
+    config.pumps[0].flowMlPerMin = 1'704;
+    config.pumps[0].maxDurationMs = 6'000;
+    config.zones[1].rule.singleLimitMl = 170;
+    constexpr MonotonicMs issuedAt = 1'000;
+    struct Case {
+        MonotonicMs startDelay;
+        MonotonicMs stopOffset;
+        bool plannedRequested;
+        bool manualRequested;
+        IrrigationResult result;
+        StopReason reason;
+        Fault fault;
+        VolumeMl charged;
+        bool startConfirmed = true;
+    };
+    const Case cases[] = {
+        {1, 5'985, false, false, IrrigationResult::Completed, StopReason::Planned, Fault::None, 170},
+        {0, 5'985, false, false, IrrigationResult::Completed, StopReason::Planned, Fault::None, 170},
+        {1, 5'985, true, false, IrrigationResult::Completed, StopReason::Planned, Fault::None, 170},
+        {2, 5'986, false, false, IrrigationResult::Completed, StopReason::Planned, Fault::None, 170},
+        {85, 5'985, false, false, IrrigationResult::Completed, StopReason::Planned, Fault::None, 168},
+        {0, 5'984, false, false, IrrigationResult::Failed, StopReason::DeviceFault, Fault::Device, 170},
+        {0, 5'984, true, false, IrrigationResult::Failed, StopReason::DeviceFault, Fault::Device, 170},
+        {0, 5'900, false, true, IrrigationResult::Stopped, StopReason::Manual, Fault::None, 168},
+        {50, 6'001, false, false, IrrigationResult::Failed, StopReason::MaximumDuration, Fault::Device, 170},
+        {0, 6'001, false, false, IrrigationResult::Failed, StopReason::MaximumDuration, Fault::ExcessDelivery, 171},
+        {5'985, 5'986, false, false, IrrigationResult::Failed, StopReason::DeviceFault, Fault::Device, 1},
+        {1, 5'985, false, false, IrrigationResult::Failed, StopReason::DeviceFault, Fault::Device, 170, false},
+        {0, 5'985, false, false, IrrigationResult::Completed, StopReason::Planned, Fault::None, 170, false},
+    };
+    for (const auto& item : cases) {
+        Irrigation engine(channels, Recovery::FirstInitialization, issuedAt);
+        clock(engine, config, issuedAt, day);
+        expect(Rejection::None, engine.accept(config, manual(1, 31, 170)));
+        save(engine);
+        const auto permit = engine.issueStart(config);
+        TEST_ASSERT_TRUE(permit.has_value());
+        TEST_ASSERT_EQUAL_UINT32(5'985, permit->plan.plannedMs);
+        TEST_ASSERT_EQUAL_UINT64(issuedAt + 5'985, permit->plannedStopMs);
+        TEST_ASSERT_EQUAL_UINT64(issuedAt + 6'000, permit->hardStopMs);
+        const auto id = permit->plan.executionId;
+        if (item.startConfirmed) {
+            TEST_ASSERT_TRUE(engine.confirmStarted(id, issuedAt + item.startDelay));
+        }
+        if (item.plannedRequested) {
+            clock(engine, config, permit->plannedStopMs, day + 5);
+            TEST_ASSERT_TRUE(engine.pendingStop()->reason == StopReason::Planned);
+        }
+        if (item.manualRequested) {
+            engine.stopAll();
+        }
+        const auto elapsed = static_cast<DurationMs>(item.stopOffset - item.startDelay);
+        TEST_ASSERT_TRUE(engine.confirmStopped({id, issuedAt + item.stopOffset, StopEvidence::Measured, elapsed}));
+        TEST_ASSERT_FALSE(engine.takeRecord().has_value());
+        const auto saved = save(engine);
+        const auto record = engine.takeRecord();
+        TEST_ASSERT_TRUE(record.has_value());
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(item.result), static_cast<int>(record->result));
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(item.reason), static_cast<int>(record->stopReason));
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(item.fault), static_cast<int>(saved.fault));
+        TEST_ASSERT_TRUE(record->actualDurationMs == elapsed);
+        TEST_ASSERT_TRUE(record->estimatedVolumeMl.has_value());
+        TEST_ASSERT_FLOAT_WITHIN(0.001, elapsed * 1'704.0 / 60'000, *record->estimatedVolumeMl);
+        TEST_ASSERT_EQUAL_UINT32(item.charged, saved.usage[0].usedMl);
+    }
+}
+
 void test_monotonic_regression_protects_pending_start_and_overflow_is_rejected() {
     const auto config = configuration();
     Irrigation engine(channels, Recovery::FirstInitialization, 100);
@@ -959,6 +1028,7 @@ int main() {
     RUN_TEST(test_late_start_after_stop_keeps_stopping_and_accounts_for_real_delivery);
     RUN_TEST(test_confirmed_never_started_releases_dispatched_reservation);
     RUN_TEST(test_clock_deadlines_and_snapshot_survive_calibration_and_wall_changes);
+    RUN_TEST(test_measured_stop_uses_absolute_deadline_after_start_delay);
     RUN_TEST(test_monotonic_regression_protects_pending_start_and_overflow_is_rejected);
     RUN_TEST(test_settlement_saturates_conversion_and_addition);
     RUN_TEST(test_contradictory_stop_evidence_cannot_release_reservation_or_hide_excess);

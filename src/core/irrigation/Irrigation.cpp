@@ -515,10 +515,13 @@ bool Irrigation::confirmStopped(PumpStopped event) {
             }
         } else if (*event.durationMs > permit.plan.maximumMs || event.stoppedAtMs > permit.hardStopMs) {
             requestStop(StopReason::MaximumDuration);
-        } else if (execution_->stopReason == StopReason::Planned && *event.durationMs < permit.plan.plannedMs) {
-            requestStop(StopReason::DeviceFault);
-        } else if (execution_->stopReason == StopReason::None) {
-            requestStop(*event.durationMs >= permit.plan.plannedMs ? StopReason::Planned : StopReason::DeviceFault);
+        } else if (execution_->stopReason == StopReason::None || execution_->stopReason == StopReason::Planned) {
+            // 许可固定绝对截止。已确认的启动延迟可以缩短实际运行时长。
+            const bool validStart = execution_->startedMs
+                ? earliestStop < permit.plannedStopMs
+                : *event.durationMs >= permit.plan.plannedMs;
+            const bool reachedDeadline = event.stoppedAtMs >= permit.plannedStopMs;
+            requestStop(validStart && reachedDeadline ? StopReason::Planned : StopReason::DeviceFault);
         }
     }
     settle(event.evidence, event.durationMs, event.stoppedAtMs, confirmedElapsedMs);
