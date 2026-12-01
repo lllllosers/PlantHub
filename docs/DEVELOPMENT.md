@@ -63,7 +63,7 @@ LittleFS 首次操作逐段确认历史分区完全为擦除态，再将 `pendin
 
 ### HW04 转储只读取证
 
-已匹配的 HW04 镜像启用 64 KiB Flash Core Dump，使用 ELF 与 CRC32。复位后仍可能留有转储，也可能因空间不足、转储失败或后续 panic 覆盖而不可用。先保全现场，待负责人单独授权后，仅 USB 供电并断开 12 V 及 MOS 控制线。核对设备与串口。手动按住 BOOT 并轻按 EN 进入 ROM 下载模式会复位主控，丢失当前易失状态。以下命令保持下载模式，esptool 可以在 RAM 运行读出桩，只读取 `0xFF0000` 起的 `0x10000` 字节。
+HW04 的原始 64 KiB Flash Core Dump 已只读保全，见 [离线核验结论](../hardware/rev-b/README.md#m3-c2-r1-实物阻断)。以下取证步骤留作后续独立授权使用。复位后仍可能留有转储，也可能因空间不足、转储失败或后续 panic 覆盖而不可用。先保全现场，在获准后仅 USB 供电并断开 12 V 及 MOS 控制线。核对设备与串口。手动按住 BOOT 并轻按 EN 进入 ROM 下载模式会复位主控，丢失当前易失状态。以下命令保持下载模式，esptool 可以在 RAM 运行读出桩，只读取 `0xFF0000` 起的 `0x10000` 字节。
 
 ```powershell
 $plantHubPython = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'
@@ -76,7 +76,7 @@ if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $dump).Length -ne 65536) { th
 Get-FileHash -LiteralPath $dump -Algorithm SHA256
 ```
 
-保留原始分区文件及哈希，转储可能含功耗状态、请求数据及栈内私有信息，存放于 Git 忽略的本地证据目录。使用已安装的 `esp-coredump` 1.18.1 读取 raw 文件，核对声明长度、ESP32-S3、CRC32、ELF Core 段及应用哈希 note。匹配时继续核对异常任务、原因与 HW04 时间线。同一固件可能经历多次崩溃，只有 ELF 匹配仍不足以认定是同一次异常。完整调用栈分析需要可用的 Xtensa GDB。以下命令可离线完成 CRC 和封装检查，若存在应用哈希 note 也会核验 ELF。全擦除态、缺失或校验失败均保留原始文件。
+保留原始分区文件、对应固件和哈希清单。转储及分析输出可能含请求数据和栈内私有信息，统一存放于 Git 忽略的本地证据目录。以下命令通过已安装的 `esp-coredump` 1.18.1 离线核对声明长度、ESP32-S3、CRC32、ELF Core 封装及可用的应用哈希 note。结合异常任务、程序计数器和现场日志判断关联。出现全擦除态、缺失或校验失败时保留原始文件并记录结果。离线分析达到足以指导验证的结论即可结束。
 
 ```powershell
 $elf = Join-Path $evidence 'firmware.elf'
