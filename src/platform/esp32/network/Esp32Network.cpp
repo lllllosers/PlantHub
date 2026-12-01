@@ -8,6 +8,7 @@
 #include <lwip/netif.h>
 #include <lwip/tcpip.h>
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -19,7 +20,10 @@ static_assert(LWIP_NETIF_EXT_STATUS_CALLBACK && LWIP_TCPIP_CORE_LOCKING,
 constexpr core::MonotonicMs closeRetry = 2'000;
 constexpr core::MonotonicMs scanRequestTimeout = 30'000;
 constexpr core::MonotonicMs scanTimeout = 10'000;
+constexpr core::MonotonicMs scanRetryDelay = 400;
 constexpr std::uint16_t scanRecordLimit = 24;
+constexpr std::int32_t recoveryDrainEvent = 0;
+constexpr std::int32_t scanDrainEvent = 1;
 netif_ext_callback_t stationCallback;
 Esp32Network* stationOwner = nullptr;  // 由 lwIP 核心锁保护。
 ESP_EVENT_DEFINE_BASE(PLANTHUB_WIFI_DRAIN);
@@ -65,7 +69,7 @@ bool Esp32Network::begin(core::MonotonicMs now) {
     if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE) {
         return false;
     }
-    if (esp_event_handler_instance_register(PLANTHUB_WIFI_DRAIN, 0, receiveEvent, this,
+    if (esp_event_handler_instance_register(PLANTHUB_WIFI_DRAIN, ESP_EVENT_ANY_ID, receiveEvent, this,
                                             &recoveryEvents_) != ESP_OK || !initializeRadio(true)) {
         release();
         return false;
@@ -230,7 +234,7 @@ bool Esp32Network::stopAndFence(core::MonotonicMs now) {
     }
     // 停止旧事件生产者后，用默认事件队列的 FIFO 边界排空已投递事件。
     recoveryFence_ = ++nextFence;
-    return esp_event_post(PLANTHUB_WIFI_DRAIN, 0, &recoveryFence_, sizeof(recoveryFence_), 0) == ESP_OK;
+    return esp_event_post(PLANTHUB_WIFI_DRAIN, recoveryDrainEvent, &recoveryFence_, sizeof(recoveryFence_), 0) == ESP_OK;
 }
 
 void Esp32Network::serviceRecovery(core::MonotonicMs now) {
@@ -248,7 +252,7 @@ void Esp32Network::serviceRecovery(core::MonotonicMs now) {
     }
 }
 
-bool Esp32Network::setStationEnabled(bool enabled, core::MonotonicMs now) {
+esp_err_t Esp32Network::setStationEnabled(bool enabled, core::MonotonicMs now) {
     portENTER_CRITICAL(&linkLock_);
     if (enabled) {
         link_.starting();
@@ -261,7 +265,7 @@ bool Esp32Network::setStationEnabled(bool enabled, core::MonotonicMs now) {
                                       : (enabled ? esp_wifi_start() : esp_wifi_stop());
     if (result == ESP_OK) {
         stationEnabled_ = enabled;
-        return true;
+        return ESP_OK;
     }
     portENTER_CRITICAL(&linkLock_);
     if (enabled) {
@@ -270,7 +274,7 @@ bool Esp32Network::setStationEnabled(bool enabled, core::MonotonicMs now) {
         link_.commandFailed();
     }
     portEXIT_CRITICAL(&linkLock_);
-    return false;
+    return result;
 }
 
 void Esp32Network::destroyInterfaces() {
@@ -298,7 +302,7 @@ void Esp32Network::destroyInterfaces() {
 void Esp32Network::release() {
     forceRadioStop();
     if (recoveryEvents_) {
-        esp_event_handler_instance_unregister(PLANTHUB_WIFI_DRAIN, 0, recoveryEvents_);
+        esp_event_handler_instance_unregister(PLANTHUB_WIFI_DRAIN, ESP_EVENT_ANY_ID, recoveryEvents_);
         recoveryEvents_ = nullptr;
     }
     destroyInterfaces();
@@ -324,7 +328,7 @@ StationConfigResult Esp32Network::configureStation(std::optional<std::uint64_t> 
     }
     const auto now = Esp32Clock::monotonicMs();
     return window_.submitStation(authorization, now, [&] {
-        if (authorization) cancelProvisioningScan(ProvisioningScan::Idle);
+        if (authorization) cancelProvisioningScan(now);
         if (!initialized_ || recovery_.active() || (authorization && !running_) || !stopRadio()) {
             return StationConfigResult::Unavailable;
         }
@@ -360,79 +364,149 @@ StationConfigResult Esp32Network::configureStation(std::optional<std::uint64_t> 
 bool Esp32Network::requestProvisioningScan(core::MonotonicMs now) {
     if (!provisioningAuthorization(now)) return false;
     if (scanStatus_ == ProvisioningScan::Scanning) return true;
-    if (scanRunning_) return false;  // 等上一轮取消后的完成事件，避免误取旧结果。
     scannedNetworks_.clear();
+    scanFailure_ = {};
+    scanStartError_ = ESP_OK;
+    nextScanStart_ = now;
     scanStatus_ = ProvisioningScan::Scanning;
     scanDeadline_ = now + scanRequestTimeout;
     return true;
 }
 
-void Esp32Network::cancelProvisioningScan(ProvisioningScan status) {
-    if (scanStatus_ == ProvisioningScan::Scanning && scanRunning_) esp_wifi_scan_stop();
+const char* Esp32Network::scanStatusName() const {
+    constexpr const char* names[]{"idle", "scanning", "ready", "failed"};
+    return names[static_cast<unsigned>(scanStatus_)];
+}
+
+void Esp32Network::cancelProvisioningScan(core::MonotonicMs now) {
     scannedNetworks_.clear();
-    scanStatus_ = status;
+    scanFailure_ = {};
+    scanStatus_ = ProvisioningScan::Idle;
+    if (scanRunning_) {
+        scanRunning_ = false;
+        scanCleanupPending_ = true;
+        nextScanCleanup_ = now;
+        serviceScanCleanup(now);
+    }
+}
+
+void Esp32Network::serviceScanCleanup(core::MonotonicMs now) {
+    if (!scanCleanupPending_) return;
+    if (scanFence_) {
+        portENTER_CRITICAL(&linkLock_);
+        const bool passed = passedScanFence_ == scanFence_;
+        if (passed) scanDone_.reset();
+        portEXIT_CRITICAL(&linkLock_);
+        if (!passed) return;
+        const auto error = esp_wifi_clear_ap_list();
+        scanCleanupError_ = error == ESP_ERR_WIFI_NOT_INIT || error == ESP_ERR_WIFI_NOT_STARTED ? ESP_OK : error;
+        scanFence_ = 0;
+        scanCleanupPending_ = false;
+        return;
+    }
+    if (now < nextScanCleanup_) return;
+    nextScanCleanup_ = now + scanRetryDelay;
+    const auto stopped = esp_wifi_scan_stop();
+    if (stopped != ESP_OK && stopped != ESP_ERR_WIFI_NOT_INIT && stopped != ESP_ERR_WIFI_NOT_STARTED) {
+        scanCleanupError_ = stopped;
+        return;
+    }
+    // 停止驱动扫描后排空已投递事件，完成事件即使缺失也能开始下一轮。
+    const auto fence = ++nextFence;
+    scanCleanupError_ = esp_event_post(PLANTHUB_WIFI_DRAIN, scanDrainEvent, &fence, sizeof(fence), 0);
+    if (scanCleanupError_ == ESP_OK) scanFence_ = fence;
+}
+
+void Esp32Network::failScan(const char* reason, esp_err_t error, std::optional<std::uint32_t> eventStatus) {
+    scanStatus_ = ProvisioningScan::Failed;
+    scanFailure_ = {reason, error, eventStatus};
+}
+
+void Esp32Network::readScanResults() {
+    std::uint16_t count = 0;
+    auto error = esp_wifi_scan_get_ap_num(&count);
+    if (error != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        failScan("scan_result_count_failed", error);
+        return;
+    }
+    scanStatus_ = ProvisioningScan::Ready;
+    if (!count) {
+        esp_wifi_clear_ap_list();
+        return;
+    }
+    count = std::min(count, scanRecordLimit);
+    std::vector<wifi_ap_record_t> records(count);
+    error = esp_wifi_scan_get_ap_records(&count, records.data());
+    if (error != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        failScan("scan_results_failed", error);
+        return;
+    }
+    // SDK 按 RSSI 降序返回，保留同名网络中最强且可用的一项。
+    for (std::uint16_t index = 0; index < count; ++index) {
+        const auto& record = records[index];
+        const auto auth = record.authmode;
+        if (auth != WIFI_AUTH_OPEN && auth != WIFI_AUTH_WPA2_PSK && auth != WIFI_AUTH_WPA_WPA2_PSK &&
+            auth != WIFI_AUTH_WPA3_PSK && auth != WIFI_AUTH_WPA2_WPA3_PSK) continue;
+        const auto* name = reinterpret_cast<const char*>(record.ssid);
+        std::string_view ssid{name, strnlen(name, sizeof(record.ssid))};
+        if (!validStationCredentials(ssid, {}) || std::any_of(scannedNetworks_.begin(), scannedNetworks_.end(),
+            [&](const auto& entry) { return entry.ssid == ssid; })) continue;
+        scannedNetworks_.push_back({std::string(ssid), record.rssi, auth != WIFI_AUTH_OPEN});
+    }
 }
 
 bool Esp32Network::serviceProvisioningScan(core::MonotonicMs now) {
-    if (scanStatus_ == ProvisioningScan::Idle && !scanRunning_) return false;
-    const bool authorized = provisioningAuthorization(now).has_value();
-    if (!authorized && scanStatus_ != ProvisioningScan::Idle) cancelProvisioningScan(ProvisioningScan::Idle);
+    serviceScanCleanup(now);
+    if (scanStatus_ != ProvisioningScan::Idle && !provisioningAuthorization(now)) cancelProvisioningScan(now);
+    if (scanStatus_ != ProvisioningScan::Scanning) return false;
 
     portENTER_CRITICAL(&linkLock_);
     const auto done = std::exchange(scanDone_, std::nullopt);
-    const bool waiting = link_.waiting();
-    const bool stationReady = link_.ready();
+    const auto link = link_;
     portEXIT_CRITICAL(&linkLock_);
-    if (done) {
+    if (scanRunning_ && done) {
         scanRunning_ = false;
-        if (scanStatus_ != ProvisioningScan::Scanning || done->status != 0 || now >= scanDeadline_) {
+        if (*done != 0) {
             esp_wifi_clear_ap_list();
-            if (scanStatus_ == ProvisioningScan::Scanning) scanStatus_ = ProvisioningScan::Failed;
-            return false;
-        }
-        scanStatus_ = ProvisioningScan::Ready;
-        if (!done->number) {
-            esp_wifi_clear_ap_list();
-            return false;
-        }
-        std::vector<wifi_ap_record_t> records(std::min<std::uint16_t>(done->number, scanRecordLimit));
-        auto count = static_cast<std::uint16_t>(records.size());
-        if (esp_wifi_scan_get_ap_records(&count, records.data()) != ESP_OK) {
-            esp_wifi_clear_ap_list();
-            scanStatus_ = ProvisioningScan::Failed;
-            return false;
-        }
-        // SDK 按 RSSI 降序返回，保留同名网络中最强且可用的一项。
-        for (std::uint16_t index = 0; index < count; ++index) {
-            const auto& record = records[index];
-            const auto auth = record.authmode;
-            if (auth != WIFI_AUTH_OPEN && auth != WIFI_AUTH_WPA2_PSK && auth != WIFI_AUTH_WPA_WPA2_PSK &&
-                auth != WIFI_AUTH_WPA3_PSK && auth != WIFI_AUTH_WPA2_WPA3_PSK) continue;
-            const auto* name = reinterpret_cast<const char*>(record.ssid);
-            std::string_view ssid{name, strnlen(name, sizeof(record.ssid))};
-            if (!validStationCredentials(ssid, {}) || std::any_of(scannedNetworks_.begin(), scannedNetworks_.end(),
-                [&](const auto& entry) { return entry.ssid == ssid; })) continue;
-            scannedNetworks_.push_back({std::string(ssid), record.rssi, auth != WIFI_AUTH_OPEN});
+            failScan("scan_event_failed", ESP_OK, *done);
+        } else {
+            readScanResults();
         }
         return false;
     }
-    if (scanStatus_ != ProvisioningScan::Scanning) return false;
     if (now >= scanDeadline_) {
-        cancelProvisioningScan(ProvisioningScan::Failed);
+        if (scanRunning_) {
+            cancelProvisioningScan(now);
+            failScan("scan_timeout");
+        } else if (scanCleanupPending_) {
+            failScan("scan_cleanup_pending", scanCleanupError_);
+        } else {
+            failScan("station_busy", scanStartError_);
+        }
         return false;
     }
     if (scanRunning_) return true;
-    if (stationStopRequired_ || waiting || retry_.state() == StationState::Connecting) return false;
+    if (scanCleanupPending_ || now < nextScanStart_ || stationStopRequired_ || link.waiting()) return false;
     if (!stationEnabled_) {
-        if (!setStationEnabled(true, now)) scanStatus_ = ProvisioningScan::Failed;
+        const auto error = setStationEnabled(true, now);
+        if (error != ESP_OK) failScan("station_enable_failed", error);
         return true;
     }
-    if (stationReady && esp_wifi_scan_start(nullptr, false) == ESP_OK) {
+    if (!link.canScan(retry_.state())) return false;
+    const auto error = esp_wifi_scan_start(nullptr, false);
+    if (error == ESP_OK) {
         scanRunning_ = true;
-        scanDeadline_ = std::min(scanDeadline_, now + scanTimeout);
+        scanDeadline_ = std::min(scanDeadline_, Esp32Clock::monotonicMs() + scanTimeout);
         return true;
     }
-    scanStatus_ = ProvisioningScan::Failed;
+    if (error == ESP_ERR_WIFI_STATE) {
+        scanStartError_ = error;
+        nextScanStart_ = now + scanRetryDelay;
+    } else {
+        failScan("scan_start_failed", error);
+    }
     return false;
 }
 
@@ -473,7 +547,7 @@ bool Esp32Network::stopProvisioning(core::MonotonicMs now) {
         return true;
     }
     window_.requestClose();
-    cancelProvisioningScan(ProvisioningScan::Idle);
+    cancelProvisioningScan(now);
     if (recovery_.active() && !recovery_.faulted()) {
         // 正在进行的受控停止负责关闭 AP，避免在同一轮重复下发停机命令。
         if (!driverOwned_) {
@@ -572,7 +646,7 @@ void Esp32Network::service(core::MonotonicMs now) {
     }
     if (stationStopRequired_ || (!stationEnabled_ && retry_.ready(now))) {
         if (!lifecycleAttempt_ || now < *lifecycleAttempt_ || now - *lifecycleAttempt_ >= closeRetry) {
-            lifecycleLate_ = !setStationEnabled(!stationStopRequired_, now);
+            lifecycleLate_ = setStationEnabled(!stationStopRequired_, now) != ESP_OK;
             if (!lifecycleLate_) {
                 stationStopRequired_ = false;
             } else {
@@ -619,10 +693,12 @@ void Esp32Network::receiveEvent(void* context, esp_event_base_t base, std::int32
     auto& network = *static_cast<Esp32Network*>(context);
     // SDK 默认处理器先运行。STA_STOP 之后 DHCP 已退出，下一次 STA_START 才开放连接。
     portENTER_CRITICAL(&network.linkLock_);
-    if (base == PLANTHUB_WIFI_DRAIN && data) {
+    if (base == PLANTHUB_WIFI_DRAIN && event == recoveryDrainEvent && data) {
         network.passedFence_ = *static_cast<const std::uint64_t*>(data);
+    } else if (base == PLANTHUB_WIFI_DRAIN && event == scanDrainEvent && data) {
+        network.passedScanFence_ = *static_cast<const std::uint64_t*>(data);
     } else if (base == WIFI_EVENT && event == WIFI_EVENT_SCAN_DONE && data) {
-        network.scanDone_ = *static_cast<const wifi_event_sta_scan_done_t*>(data);
+        network.scanDone_ = static_cast<const wifi_event_sta_scan_done_t*>(data)->status;
     } else if (base == WIFI_EVENT && event == WIFI_EVENT_STA_STOP) {
         network.link_.stopped();
     } else if (event == WIFI_EVENT_STA_START) {

@@ -131,6 +131,14 @@ void DeviceConsole::status(Print& out) {
     address(out, "ap_ip", net.provisioningIPv4);
     out.println();
 
+    const auto& scan = network_.scanFailure();
+    const auto cleanup = network_.scanCleanupError();
+    out.printf("WIFI SCAN state=%s results=%u reason=%s sdk=%s cleanup=%s event=",
+               network_.scanStatusName(), static_cast<unsigned>(network_.scannedNetworks().size()),
+               scan.reason ? scan.reason : "-", esp_err_to_name(scan.sdkError), esp_err_to_name(cleanup));
+    if (scan.eventStatus) out.printf("%lu\n", static_cast<unsigned long>(*scan.eventStatus));
+    else out.println("-");
+
     constexpr const char* timeNames[]{"unsynchronized", "confirmed", "rechecking", "timer-fault"};
     constexpr const char* syncNames[]{"none", "confirmed", "failed", "timed-out", "rejected", "cancelled"};
     const auto now = clock_.now();

@@ -372,6 +372,38 @@ void test_station_events_are_gated_by_stop_start_and_real_address_time() {
     TEST_ASSERT_TRUE(station.poll(80'001, 80'001) == StationAction::Disconnect);
 }
 
+void test_provisioning_scan_allows_online_sta_after_dhcp_and_waits_during_connect() {
+    StationLink link;
+    StationRetry retry;
+    retry.reset(true, 100);
+    TEST_ASSERT_FALSE(link.canScan(retry.state()));
+    link.starting();
+    TEST_ASSERT_FALSE(link.canScan(retry.state()));
+    link.started();
+    TEST_ASSERT_TRUE(link.canScan(retry.state()));
+
+    TEST_ASSERT_TRUE(link.poll(retry, 100, false) == StationAction::Connect);
+    link.connect();
+    TEST_ASSERT_FALSE(link.canScan(retry.state()));
+    link.address(120, true);
+    TEST_ASSERT_FALSE(link.canScan(retry.state()));
+    TEST_ASSERT_TRUE(link.poll(retry, 120, true) == StationAction::None);
+    TEST_ASSERT_TRUE(retry.state() == StationState::Online);
+    TEST_ASSERT_FALSE(link.ready());
+    TEST_ASSERT_TRUE(link.canScan(retry.state()));
+
+    link.lost();
+    TEST_ASSERT_FALSE(link.canScan(retry.state()));
+    link.stopping();
+    TEST_ASSERT_FALSE(link.canScan(retry.state()));
+    link.stopped();
+    TEST_ASSERT_FALSE(link.canScan(retry.state()));
+    link.starting();
+    link.started();
+    retry.reset(false, 130);
+    TEST_ASSERT_TRUE(link.canScan(retry.state()));
+}
+
 void test_provisioning_window_rejects_replays_and_latches_required_close() {
     ProvisioningWindow window;
     TEST_ASSERT_FALSE(window.canOpen(0));
@@ -738,6 +770,7 @@ int main() {
     RUN_TEST(test_distinct_ntp_exchanges_are_needed_for_rechecking_and_cleanup);
     RUN_TEST(test_direct_clock_reads_and_confirmation_advance_the_monotonic_fence);
     RUN_TEST(test_station_events_are_gated_by_stop_start_and_real_address_time);
+    RUN_TEST(test_provisioning_scan_allows_online_sta_after_dhcp_and_waits_during_connect);
     RUN_TEST(test_provisioning_window_rejects_replays_and_latches_required_close);
     RUN_TEST(test_station_submission_gates_radio_and_flash_even_if_expired_ap_can_close);
     RUN_TEST(test_sta_recovery_rebuilds_only_after_drain_and_requires_new_start_confirmation);

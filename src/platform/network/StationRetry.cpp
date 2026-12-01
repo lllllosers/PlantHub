@@ -172,6 +172,12 @@ bool StationLink::ready() const {
     return phase_ == Phase::Ready;
 }
 
+bool StationLink::canScan(StationState state) const {
+    // DHCP 成功后仍保留 Connecting 阶段以接收后续断链事件。
+    return state != StationState::Connecting &&
+           (phase_ == Phase::Ready || (phase_ == Phase::Connecting && state == StationState::Online));
+}
+
 bool StationLink::waiting() const {
     return phase_ == Phase::Starting || phase_ == Phase::Stopping;
 }

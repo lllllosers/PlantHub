@@ -169,7 +169,8 @@ Web 与调度器在同一个普通服务上下文读取执行视图。运行时�
 ### 设备端访问约定
 
 - PlatformIO 从同一 `frontend/` 生成可复现的 gzip 静态资源，随应用镜像写入 Flash。设备按类型提供本机资源，使用 `Cache-Control: no-store` 及时加载新固件的页面。模拟输入模块仅由 Windows 服务提供。Arduino WebServer 提供监听和响应头，设备适配在接收层限制请求行、首部、请求体及收发时长，逐段以非阻塞方式处理单个连接。持久化和有界历史读取由应用循环负责，停泵与最大时限由独立控制路径和定时机制维持。
-- 临时 AP 按实际本地地址仅开放配网页、配网资源及网络状态，允许 `POST /api/v1/network/provision` 提交 `ssid`、`password`、`code`。本地串口开启限时 WPA2 AP 并暂停自动，随机码绑定本次窗口。扫描只在有效窗口开放，`POST /api/v1/network/scan` 申请异步扫描，`GET` 读取状态和最多 24 条候选中的去重结果。扫描完成事件由网络服务消费，连接已在进行时先推进现有连接，运行中的扫描有独立截止。应用配置前重新检查授权与空闲状态。安装与操作见[首次设备 Web 试用](DEVELOPMENT.md#首次设备-web-试用)。
+- 临时 AP 按实际本地地址仅开放配网页、配网资源及网络状态，允许 `POST /api/v1/network/provision` 提交 `ssid`、`password`、`code`。本地串口开启限时 WPA2 AP 并暂停自动，随机码绑定本次窗口。应用配置前重新检查授权与空闲状态。安装与操作见[首次设备 Web 试用](DEVELOPMENT.md#首次设备-web-试用)。
+- 扫描只在有效配网窗口开放。`POST /api/v1/network/scan` 受理异步扫描，进行中重复申请沿用当前扫描。`GET` 返回 `state`（`idle`、`scanning`、`ready`、`failed`）和 `networks`，失败时另返回 `reason`。扫描先让进行中的 STA 连接完成，允许已联网 STA 后台扫描。请求总时限为 30 秒，实际扫描最多 10 秒。取消时先停止 SDK 扫描，再经事件队列边界清理旧事件后才允许下一次启动。网络服务最多读取 24 条候选，按 SSID 保留最强的可用结果，返回 `ssid`、`rssi`（dBm）及 `encrypted`。读取结果失败、设备忙和扫描超时分别报告，空结果可以是正常完成。
 - STA 页面、监控、配置、历史和灌溉向可信家庭局域网免登录开放。设备逐次核对本地接口和 Host，写请求须携带精确同源 Origin。网络状态 `GET /api/v1/network/status` 返回 `stationState`、可空 `stationIp`、`stationIssue`、`stationConfigured` 及可能存在的 `lastSaveResult`。STA 页面可 `PUT /api/v1/network/station` 提交 `ssid` 和 `password`。两条配置写请求以 202 表示待处理，连接及保存结果以实际网络状态为准。升级忽略历史认证 NVS 数据，沿用已有 Wi-Fi、业务配置、账本及历史格式。
 - 设备主状态报告 `networkState`、`stationIp`、`networkIssue` 及泵控初始化失败 `pump_unavailable`。新灌溉在运行服务未就绪时返回 503，停止仍可提交。`pumpsVerifiedOff` 是控制器软件状态，实物关停另行观察。缺测保持缺失或失败，未标定但有效的原始读数可用于采集干湿点。历史查询最多扫描 128 个目录项，读取最多 8 个文件各自末尾的 8 KiB，超出时以 `limited` 提示。
 - 设备 HTTP 接收的 1024 B 栈缓冲在解析及请求分发前退出，分区及规则 JSON 按字段生成。业务请求体上限 4 KiB，解析深度有限。ESP32 传输层限制已生成的响应为 32 KiB，生成过程仍需预留堆空间。可捕获的分配失败关闭本次连接，浏览器继续按原请求状态核对。`/diagnostics` 的 `irrigationTrace` 记录当前阶段、执行编号、关联请求及分组和最近执行编号，可空字段表示当时不可用。跟踪数据按需读取。

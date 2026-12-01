@@ -8,6 +8,23 @@ const networks = document.querySelector('#networks');
 const { ssid, password } = form.elements;
 const visibility = document.querySelector('#show-password');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const scanRetryHint = '可重新扫描或手动输入名称。';
+const scanFailures = {
+  station_busy: '设备仍在连接家庭 Wi-Fi。',
+  station_enable_failed: '设备无法启用扫描所需的 Wi-Fi 模式。',
+  scan_start_failed: '设备无法启动 Wi-Fi 扫描。',
+  scan_event_failed: '设备报告 Wi-Fi 扫描失败。',
+  scan_timeout: '设备扫描超时。',
+  scan_result_count_failed: '设备无法读取扫描结果。',
+  scan_results_failed: '设备无法读取扫描结果。',
+  scan_cleanup_pending: '设备仍在清理上次扫描。',
+  scan_unavailable: '当前配网窗口暂不能扫描。',
+  provisioning_only: '配网窗口已不可用。请确认仍连接设备热点。',
+};
+
+function transientScanError(error) {
+  return !error.status || [408, 429].includes(error.status) || error.status >= 500;
+}
 
 function selectNetwork(button, network) {
   for (const choice of networks.children) choice.setAttribute('aria-pressed', String(choice === button));
@@ -33,17 +50,42 @@ visibility.addEventListener('click', () => {
 });
 
 async function scan() {
+  if (scanButton.disabled) return;
   scanButton.disabled = true;
   scanStatus.textContent = '正在扫描附近网络…';
   networks.replaceChildren();
   try {
-    await api('/network/scan', 'POST', {});
-    const deadline = Date.now() + 32_000;
-    do {
-      await sleep(700);
-      const result = await api('/network/scan');
+    // 受理回包也可能丢失。继续查询当前状态，由用户决定是否再次发起扫描。
+    await api('/network/scan', 'POST', {}).catch(error => {
+      if (!transientScanError(error)) throw error;
+    });
+    const deadline = performance.now() + 34_000;
+    let interval = 700;
+    let unreachable = false;
+    while (performance.now() < deadline) {
+      await sleep(Math.min(interval, deadline - performance.now()));
+      if (performance.now() >= deadline) break;
+      let result;
+      try {
+        result = await api('/network/scan');
+      } catch (error) {
+        if (!transientScanError(error)) throw error;
+        unreachable = true;
+        interval = Math.min(interval * 2, 2800);
+        scanStatus.textContent = '正在尝试恢复与设备热点的连接…';
+        continue;
+      }
+      unreachable = false;
+      interval = 700;
+      scanStatus.textContent = '正在扫描附近网络…';
       if (result.state === 'scanning') continue;
-      if (result.state !== 'ready') break;
+      if (result.state !== 'ready') {
+        const message = result.state === 'failed'
+          ? scanFailures[result.reason] ?? '设备扫描失败。'
+          : '设备未开始扫描。';
+        scanStatus.textContent = message + scanRetryHint;
+        return;
+      }
       for (const network of result.networks) {
         const button = document.createElement('button');
         button.type = 'button';
@@ -55,13 +97,13 @@ async function scan() {
       }
       scanStatus.textContent = networks.children.length ? '请选择网络。' : '未找到可用网络，可重新扫描或手动输入名称。';
       return;
-    } while (Date.now() < deadline);
-  } catch {
-    // 共享无线射频期间临时热点可能短暂无法响应，保留手动入口。
+    }
+    scanStatus.textContent = (unreachable ? '暂时无法连接设备热点。' : '等待扫描结果超时。') + scanRetryHint;
+  } catch (error) {
+    scanStatus.textContent = (scanFailures[error.message] ?? '无法读取设备扫描状态。') + scanRetryHint;
   } finally {
     scanButton.disabled = false;
   }
-  scanStatus.textContent = '扫描未完成，可重新扫描或手动输入名称。';
 }
 
 async function checkConnection() {

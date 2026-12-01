@@ -286,9 +286,9 @@ web::Response DeviceWeb::scanNetworks(bool start) {
         }
         return {202, R"({"state":"scanning"})"};
     }
-    constexpr const char* names[]{"idle", "scanning", "ready", "failed"};
     JsonDocument status;
-    status["state"] = names[static_cast<unsigned>(network_.scanStatus())];
+    status["state"] = network_.scanStatusName();
+    if (const auto reason = network_.scanFailure().reason) status["reason"] = reason;
     auto networks = status["networks"].to<JsonArray>();
     for (const auto& network : network_.scannedNetworks()) {
         auto item = networks.add<JsonObject>();

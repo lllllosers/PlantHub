@@ -51,7 +51,7 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 | 指令 | 用途及条件 |
 | --- | --- |
-| `HELP`、`STATUS` | 查看命令，检查 Flash、PSRAM、泵控是否就绪与空闲、NVS、LittleFS、STA/AP 及 UTC。N16R8 预期 Flash 16777216 B、PSRAM 8388608 B。泵控状态来自固件内部。 |
+| `HELP`、`STATUS` | 查看命令，检查 Flash、PSRAM、泵控是否就绪与空闲、NVS、LittleFS、STA/AP 及 UTC。`WIFI SCAN` 给出当前扫描状态、结果数量、失败原因、SDK 错误或事件状态。N16R8 预期 Flash 16777216 B、PSRAM 8388608 B。泵控状态来自固件内部。 |
 | `RESOURCE STATUS` | 按需读取 ELF 标识、复位原因代码、运行毫秒数、loopTask/ph-nvs/ph-pump 栈容量及本次任务历史最小剩余字节、内部及 PSRAM 的 8 位堆、NVS 条目和请求账本。不可用项用 `-` 或 `unavailable`。 |
 | `PSRAM TEST` | 空闲时抽检 64 KiB 两种数据模式，预期 `OK PSRAM TEST bytes=65536 patterns=2`。 |
 | `I2C SCAN`、`SENSORS READ` | 空闲时检查 ADS1115 `0x48`、SHT31 `0x44`、两路 ADC 原始码及估算电压、温湿度及 CRC。 |
@@ -86,6 +86,8 @@ $elf = Join-Path $evidence 'firmware.elf'
 ### M3-C3 定向实物验证
 
 综合交付及放行后，先在动力和 MOS 控制线隔离、仅 USB 供电的条件下增量更新实际 APP 槽。核对固件 ELF、Wi-Fi、配置、标定、额度与历史。记录启动和空闲的 `RESOURCE STATUS`，再记录单区、50/100 mL 分组、历史分页、分区状态、Web 诊断及连续结算前后的资源。对照请求编号、分组编号、执行编号和阶段，观察一次正常保留期结束后的可靠清理。容量边界优先用 Native 及模拟器构造，真实设备的极限测试需另行授权并说明历史及额度影响。
+
+HW01 在家庭 Wi-Fi 已联网时执行 `AP START`。手机进入临时热点的 `192.168.4.1` 配网页，验证自动扫描、手动重扫、候选 SSID、信号和加密状态。短暂离开热点后重新连接，观察状态查询是否恢复。验证找不到目标时仍可手动填写 SSID，结束后用 `AP STOP` 核对家庭 Wi-Fi 保持可用。扫描失败时查看串口 `STATUS` 的 `WIFI SCAN` 行。该行仅记录状态、结果数量及错误，不输出 SSID、密码或配网码。
 
 栈高水位是任务生命周期内按填充字节统计的历史最小剩余，并包含测量路径自身的栈使用。内部 8 位堆与 PSRAM 8 位堆分别提供当前、历史最小和最大连续块。NVS 条目仅在可获取时报告，最近编码字节数来自本次启动成功编码的快照，落盘可靠性以另列账本状态为准。出现异常重启、栈保护、资源耗尽、可靠保存失败或未知输出时暂停并保全日志、镜像及可能的转储。获准带动力后再验证真实网络与 Flash 争用下的停止，精确时延和启停波形使用示波器或逻辑分析仪。
 

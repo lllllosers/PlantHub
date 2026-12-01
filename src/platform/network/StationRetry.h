@@ -49,6 +49,7 @@ public:
     void address(core::MonotonicMs now, bool assigned);
     StationAction poll(StationRetry& retry, core::MonotonicMs now, bool liveAddress) const;
     bool ready() const;
+    bool canScan(StationState state) const;
     bool waiting() const;
     bool awaitingStop() const;
     std::optional<core::MonotonicMs> addressAt() const { return addressAt_; }
