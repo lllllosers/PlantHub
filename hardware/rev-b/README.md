@@ -86,6 +86,8 @@ Windows 隔离模拟器以 50/100 mL 成功执行分组，故意丢弃真实受�
 
 现场家庭 Wi-Fi 已连接，临时 AP 可访问，自动和手动扫描均返回 `failed`。基线源码误用 STA 发起连接前的 `ready()` 作为扫描门槛。DHCP 成功后 `StationRetry` 已在线，`StationLink` 仍跟踪当前连接，`ready()` 为假，扫描直接失败且未调用 SDK。M3-C3-B 单独判断扫描条件，允许已联网设备扫描，保留现有 STA 和 AP 生命周期。ESP-IDF 5.5.2 默认主动扫描每信道最多 120 ms，后台扫描在信道之间回到当前信道 30 ms。保留 10 秒实际扫描时限，现场耗时、无线恢复和重扫留待 [定向实物验证](../../docs/DEVELOPMENT.md#m3-c3-定向实物验证)。参考 [ESP-IDF 5.5.2 扫描说明](https://docs.espressif.com/projects/esp-idf/en/v5.5.2/esp32s3/api-guides/wifi.html#esp32-s3-wi-fi-scan)。
 
+M3-C3-A～C 已通过独立源码审查。综合候选镜像已归档，保留 H2-25 及以上实物记录。HW01、HW03、HW04 整改效果及升级后数据接续，待负责人放行后按 [M3-C3 实物验收清单](../../docs/DEVELOPMENT.md#m3-c3-定向实物验证) 验证。
+
 | 探头通道 | 空气参考 | 水中参考 |
 | --- | ---: | ---: |
 | A0 | 2.725375 V | 0.989875 V |
