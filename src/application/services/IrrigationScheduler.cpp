@@ -17,6 +17,15 @@ core::AutomaticView IrrigationScheduler::automaticView(const core::IrrigationZon
     return view;
 }
 
+std::optional<core::MonotonicMs> IrrigationScheduler::nextSampleIn(core::MonotonicMs now) const {
+    const auto* snapshot = configuration_.current();
+    const auto last = monitoring_.lastCollection_;
+    if (!snapshot || !last || now < *last) return {};
+    const auto elapsed = now - *last;
+    const auto interval = snapshot->config.sampleIntervalMs;
+    return elapsed < interval ? std::optional<core::MonotonicMs>{interval - elapsed} : std::nullopt;
+}
+
 IrrigationScheduler::IrrigationScheduler(core::ChannelCapabilities channels, const Clock& clock, SensorSource& sensors,
                                          PumpController& pump, ConfigStore& configStore, RuntimeStateStore& runtimeStore,
                                          HistorySink& history)

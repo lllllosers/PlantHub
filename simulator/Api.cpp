@@ -112,6 +112,7 @@ Response staticFile(const Request& request, const fs::path& frontend) {
         {"/styles.css", {"styles.css", "text/css; charset=utf-8"}},
         {"/app.js", {"app.js", "text/javascript; charset=utf-8"}},
         {"/api.js", {"api.js", "text/javascript; charset=utf-8"}},
+        {"/presentation.js", {"presentation.js", "text/javascript; charset=utf-8"}},
         {"/management.js", {"management.js", "text/javascript; charset=utf-8"}},
         {"/simulation.js", {"simulation.js", "text/javascript; charset=utf-8"}},
         {"/plant.svg", {"plant.svg", "image/svg+xml"}}

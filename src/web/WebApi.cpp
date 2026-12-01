@@ -483,12 +483,21 @@ std::string renderZone(const SystemConfig& config, const IrrigationZone& zone,
             "executing", "date_protected"};
         const auto runtime = scheduler.automaticView(zone, now);
         const auto& window = config.autoIrrigationWindow;
+        std::optional<std::int32_t> nextScheduleSeconds;
+        if (runtime.nextMinuteOfDay && now.utc) {
+            const auto local = localTime(*now.utc, config.utcOffsetMinutes);
+            if (local) nextScheduleSeconds = *runtime.nextMinuteOfDay * 60 -
+                (86'400 - static_cast<std::int32_t>(local->secondsRemaining));
+        }
         automatic = "{";
         appendMember(automatic, "state", quote(name(runtime.state, states)));
         appendMember(automatic, "lowReadings", number(runtime.lowReadings));
         appendMember(automatic, "candidate", boolean(runtime.candidate));
         appendMember(automatic, "coolingMs", number(runtime.coolingMs));
         appendMember(automatic, "nextMinuteOfDay", number(runtime.nextMinuteOfDay));
+        appendMember(automatic, "nextScheduleSeconds", number(nextScheduleSeconds));
+        appendMember(automatic, "nextSampleMs", zone.rule.mode == AutoMode::Smart ?
+            number(scheduler.nextSampleIn(now.monotonicMs)) : "null");
         appendMember(automatic, "sampleIntervalMs", number(config.sampleIntervalMs));
         appendMember(automatic, "utcOffsetMinutes", number(config.utcOffsetMinutes));
         appendMember(automatic, "windowEnabled", boolean(window.enabled));

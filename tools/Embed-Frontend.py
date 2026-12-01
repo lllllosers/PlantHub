@@ -14,6 +14,7 @@ assets = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
     "api.js": "text/javascript; charset=utf-8",
+    "presentation.js": "text/javascript; charset=utf-8",
     "management.js": "text/javascript; charset=utf-8",
     "plant.svg": "image/svg+xml",
     "provision.html": "text/html; charset=utf-8",

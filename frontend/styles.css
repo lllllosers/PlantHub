@@ -118,7 +118,9 @@ dt { color: var(--muted); }
 dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 label { display: grid; gap: 5px; color: var(--muted); font-size: .85rem; }
 input, select { width: 100%; min-height: 42px; font: inherit; color: var(--ink); background: #fcfdfb; border: 1px solid #cad9ca; border-radius: 10px; padding: 6px 10px; }
-form .grid { gap: 10px; }
+form .grid { gap: 10px; align-items: start; }
+form .grid :is(label, div), .schedule-row label { min-width: 0; }
+form .grid :is(input, select), .schedule-row input { min-width: 0; max-width: 100%; }
 .feedback { padding: 10px 13px; border-radius: 10px; margin-top: 12px; background: var(--tint); font-size: .86rem; overflow-wrap: anywhere; }
 .feedback[data-tone="error"] { background: #fcece8; color: var(--danger); }
 .feedback[data-tone="warn"] { background: #f7edd9; color: #755220; }
@@ -135,6 +137,7 @@ footer { display: flex; justify-content: space-between; gap: 10px; margin: 24px 
 #editor, #restore-default { width: min(620px, calc(100% - 26px)); padding: clamp(14px, 4vw, 24px); border: 1px solid var(--line); border-radius: 18px; color: var(--ink); }
 dialog::backdrop { background: #172b2266; }
 .restore-tools { margin-block: 5px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.restore-tools small { white-space: nowrap; }
 .restore-link { color: var(--green); border: 0; background: transparent; min-height: 32px; padding: 3px 0; text-decoration: underline; }
 .restore-link:hover { background: transparent; color: var(--green-dark); }
 .restore-changes { margin-block: 8px; }
@@ -145,7 +148,13 @@ dialog::backdrop { background: #172b2266; }
 .capture, #add-schedule { margin-top: 8px; }
 .check { display: flex; align-items: center; gap: 8px; }
 .check input { width: 17px; min-height: 17px; accent-color: var(--green); }
-.schedule-row { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 8px; margin-bottom: 8px; }
+.schedule-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: start; gap: 8px; margin-bottom: 8px; }
+.schedule-row button { align-self: end; min-height: 42px; }
+.rule-facts, .schedule-list { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.schedule-list { list-style: none; margin: 5px 0; padding: 0; font-size: .86rem; }
+.schedule-list li, .rule-facts span { white-space: nowrap; }
+.schedule-list li { background: var(--tint); border-radius: 7px; padding: 3px 8px; }
+.schedule-list span { margin-left: .35em; }
 .member { flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .member span { flex: 1 1 105px; }
 .chooser { align-items: end; }
@@ -166,7 +175,6 @@ dialog::backdrop { background: #172b2266; }
   .topbar { padding-top: 6px; }
   .subnav a { flex: 1 1 42%; }
   .editor-header .danger { min-height: 34px; }
-  .schedule-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
 }
 
 @media (max-width: 360px) {

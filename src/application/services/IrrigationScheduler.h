@@ -18,6 +18,7 @@ public:
     ConfigResult replaceConfiguration(core::SystemConfig next);
     ConfigResult restoreConfiguration(core::SystemConfig next, bool requiresPause);
     core::AutomaticView automaticView(const core::IrrigationZone& zone, core::ClockSample now) const;
+    std::optional<core::MonotonicMs> nextSampleIn(core::MonotonicMs now) const;
 
     const ConfigurationService& configuration() const { return configuration_; }
     const MonitoringService& monitoring() const { return monitoring_; }

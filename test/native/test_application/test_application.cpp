@@ -223,6 +223,34 @@ void test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone()
     TEST_ASSERT_EQUAL_UINT32(2, device.history.irrigation.size());
 }
 
+void test_automation_api_reports_time_from_device_clock_and_previous_collection() {
+    Rig device;
+    auto config = twoPlants();
+    config.sampleIntervalMs = 60'000;
+    config.zones[0].rule.mode = AutoMode::Scheduled;
+    config.zones[0].rule.schedule = {{301, 10}};
+    config.zones[1].rule.mode = AutoMode::Smart;
+    device.configure(config);
+    const auto collection = device.clock.ms;
+    const web::ApiContext context{device.app, device.clock, device.app.capabilities(),
+        {true}, {"device", "sntp"}, {}};
+    const web::Request request{"GET", "/api/v1/zones?view=automation", ""};
+    device.advance(15'000, 3);
+    const auto view = web::handleApi(request, context);
+    TEST_ASSERT_EQUAL(200, view.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, view.body.find("\"nextMinuteOfDay\":301,\"nextScheduleSeconds\":45,\"nextSampleMs\":null"));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, view.body.find("\"nextScheduleSeconds\":null,\"nextSampleMs\":45000"));
+    device.clock.trusted = false;
+    const auto unknown = web::handleApi(request, context);
+    TEST_ASSERT_EQUAL(std::string::npos, unknown.body.find("\"nextScheduleSeconds\":45"));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, unknown.body.find("\"state\":\"time_unknown\""));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, unknown.body.find("\"nextSampleMs\":45000"));
+    device.clock.ms = collection + config.sampleIntervalMs;
+    const auto overdue = web::handleApi(request, context);
+    TEST_ASSERT_EQUAL(std::string::npos, overdue.body.find("\"nextSampleMs\":45000"));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, overdue.body.find("\"nextSampleMs\":null"));
+}
+
 void test_smart_rejects_cached_and_failed_samples_and_restarts_after_config_change() {
     Rig device;
     auto config = twoPlants();
@@ -1131,6 +1159,7 @@ int main() {
     RUN_TEST(test_device_boot_pause_blocks_saved_automatic_rules_but_allows_web_manual_delivery);
     RUN_TEST(test_device_web_separates_ap_from_station_and_requires_same_origin_writes);
     RUN_TEST(test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone);
+    RUN_TEST(test_automation_api_reports_time_from_device_clock_and_previous_collection);
     RUN_TEST(test_smart_rejects_cached_and_failed_samples_and_restarts_after_config_change);
     RUN_TEST(test_auto_window_leaves_monitoring_history_and_manual_independent);
     RUN_TEST(test_config_validation_atomic_save_watermarks_and_accounting_bindings);
