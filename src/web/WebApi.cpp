@@ -50,15 +50,20 @@ std::string number(std::optional<T> value) {
 
 std::string boolean(bool value) { return value ? "true" : "false"; }
 
+void appendMember(std::string& result, std::string_view key, std::string_view value) {
+    if (result.size() > 1) result += ',';
+    result += quote(key);
+    result += ':';
+    result += value;
+}
+
 std::string object(std::initializer_list<std::pair<std::string_view, std::string>> fields) {
     std::string result = "{";
     for (const auto& [key, value] : fields) {
-        if (result.size() > 1) {
-            result += ',';
-        }
-        result += quote(key) + ':' + value;
+        appendMember(result, key, value);
     }
-    return result + '}';
+    result += '}';
+    return result;
 }
 
 template <typename Range, typename Render>
@@ -193,14 +198,19 @@ IrrigationRule readRule(const Fields& fields) {
 }
 
 std::string renderRule(const IrrigationRule& rule) {
-    return object({
-        {"autoMode", quote(name(rule.mode, modes))}, {"singleLimitMl", number(rule.singleLimitMl)},
-        {"dailyLimitMl", number(rule.dailyLimitMl)}, {"lowMoisturePercent", number(rule.lowMoisturePercent)},
-        {"consecutiveLowReadings", number(rule.consecutiveLowReadings)}, {"smartDoseMl", number(rule.smartDoseMl)},
-        {"cooldownMs", number(rule.cooldownMs)}, {"schedule", array(rule.schedule, [](const auto& item) {
-            return object({{"minuteOfDay", number(item.minuteOfDay)}, {"targetVolumeMl", number(item.targetVolumeMl)}});
-        })}
-    });
+    std::string result = "{";
+    appendMember(result, "autoMode", quote(name(rule.mode, modes)));
+    appendMember(result, "singleLimitMl", number(rule.singleLimitMl));
+    appendMember(result, "dailyLimitMl", number(rule.dailyLimitMl));
+    appendMember(result, "lowMoisturePercent", number(rule.lowMoisturePercent));
+    appendMember(result, "consecutiveLowReadings", number(rule.consecutiveLowReadings));
+    appendMember(result, "smartDoseMl", number(rule.smartDoseMl));
+    appendMember(result, "cooldownMs", number(rule.cooldownMs));
+    appendMember(result, "schedule", array(rule.schedule, [](const auto& item) {
+        return object({{"minuteOfDay", number(item.minuteOfDay)}, {"targetVolumeMl", number(item.targetVolumeMl)}});
+    }));
+    result += '}';
+    return result;
 }
 
 Plant readPlant(EntityId id, const Fields& fields) {
@@ -473,23 +483,39 @@ std::string renderZone(const SystemConfig& config, const IrrigationZone& zone,
             "executing", "date_protected"};
         const auto runtime = scheduler.automaticView(zone, now);
         const auto& window = config.autoIrrigationWindow;
-        automatic = object({{"state", quote(name(runtime.state, states))}, {"lowReadings", number(runtime.lowReadings)},
-            {"candidate", boolean(runtime.candidate)}, {"coolingMs", number(runtime.coolingMs)},
-            {"nextMinuteOfDay", number(runtime.nextMinuteOfDay)}, {"sampleIntervalMs", number(config.sampleIntervalMs)},
-            {"utcOffsetMinutes", number(config.utcOffsetMinutes)}, {"windowEnabled", boolean(window.enabled)},
-            {"startMinute", number(window.startMinute)}, {"endMinute", number(window.endMinute)}});
+        automatic = "{";
+        appendMember(automatic, "state", quote(name(runtime.state, states)));
+        appendMember(automatic, "lowReadings", number(runtime.lowReadings));
+        appendMember(automatic, "candidate", boolean(runtime.candidate));
+        appendMember(automatic, "coolingMs", number(runtime.coolingMs));
+        appendMember(automatic, "nextMinuteOfDay", number(runtime.nextMinuteOfDay));
+        appendMember(automatic, "sampleIntervalMs", number(config.sampleIntervalMs));
+        appendMember(automatic, "utcOffsetMinutes", number(config.utcOffsetMinutes));
+        appendMember(automatic, "windowEnabled", boolean(window.enabled));
+        appendMember(automatic, "startMinute", number(window.startMinute));
+        appendMember(automatic, "endMinute", number(window.endMinute));
+        automatic += '}';
     }
-    return object({{"id", number(zone.id)}, {"name", quote(zone.name)}, {"pumpId", number(zone.pumpId)},
-                       {"pumpChannel", pump ? number(pump->channel) : "null"},
-                       {"flowMlPerMin", pump ? number(pump->flowMlPerMin) : "null"},
-                       {"singleLimitMl", number(zone.rule.singleLimitMl)}, {"dailyLimitMl", number(zone.rule.dailyLimitMl)},
-                       {"autoMode", quote(name(zone.rule.mode, modes))}, {"rule", renderRule(zone.rule)},
-                       {"representativeSensorId", number(zone.representativeSensorId)},
-                       {"quickDosesMl", array(quick, [](auto dose) { return number(dose); })},
-                       {"quickDoseBlocked", blocked},
-                       {"autoRuntime", automatic},
-                       {"usedMl", number(used)}, {"reservedMl", engine ? number(pending) : "null"},
-                       {"remainingMl", engine && zone.rule.dailyLimitMl ? number(engine->remaining(zone.id, *zone.rule.dailyLimitMl)) : "null"}});
+    std::string result = "{";
+    appendMember(result, "id", number(zone.id));
+    appendMember(result, "name", quote(zone.name));
+    appendMember(result, "pumpId", number(zone.pumpId));
+    appendMember(result, "pumpChannel", pump ? number(pump->channel) : "null");
+    appendMember(result, "flowMlPerMin", pump ? number(pump->flowMlPerMin) : "null");
+    appendMember(result, "singleLimitMl", number(zone.rule.singleLimitMl));
+    appendMember(result, "dailyLimitMl", number(zone.rule.dailyLimitMl));
+    appendMember(result, "autoMode", quote(name(zone.rule.mode, modes)));
+    appendMember(result, "rule", renderRule(zone.rule));
+    appendMember(result, "representativeSensorId", number(zone.representativeSensorId));
+    appendMember(result, "quickDosesMl", array(quick, [](auto dose) { return number(dose); }));
+    appendMember(result, "quickDoseBlocked", blocked);
+    appendMember(result, "autoRuntime", automatic);
+    appendMember(result, "usedMl", number(used));
+    appendMember(result, "reservedMl", engine ? number(pending) : "null");
+    appendMember(result, "remainingMl", engine && zone.rule.dailyLimitMl
+        ? number(engine->remaining(zone.id, *zone.rule.dailyLimitMl)) : "null");
+    result += '}';
+    return result;
 }
 
 std::string receipt(RequestId id, RequestStage stage, IrrigationResult result, const CriticalState* persisted) {
@@ -597,6 +623,7 @@ std::string irrigationStatus(const app::IrrigationService& service, const PumpVi
     const auto* zone = config && plan ? findById(config->zones, plan->request.dose.zoneId) : nullptr;
     const auto* configuredPump = config && plan ? findById(config->pumps, plan->pumpId) : nullptr;
     const auto active = plan ? object({{"executionId", quote(number(plan->executionId))},
+                                      {"requestId", plan->request.requestId ? quote(number(plan->request.requestId)) : "null"},
                                       {"zoneId", number(plan->request.dose.zoneId)},
                                       {"zoneName", zone ? quote(zone->name) : "null"},
                                       {"pumpId", number(plan->pumpId)},
@@ -614,6 +641,21 @@ std::string irrigationStatus(const app::IrrigationService& service, const PumpVi
                    {"stateReliable", boolean(engine && engine->stateReliable())},
                    {"pumpsVerifiedOff", boolean(pump.verifiedOff)},
                    {"runtimeSaveFailed", boolean(service.runtimeSaveFailed())}, {"outputAvailable", boolean(service.outputAvailable())}, {"group", group}});
+}
+
+std::string irrigationTrace(const Irrigation* engine) {
+    if (!engine) return "null";
+    const auto plan = engine->displayPlan();
+    const auto group = engine->groupProgress();
+    const auto id = group ? group->first : plan ? plan->request.requestId : 0;
+    const auto& receipts = engine->state().manualReceipts;
+    const auto receipt = std::find_if(receipts.begin(), receipts.end(),
+        [id](const auto& item) { return item.requestId == id; });
+    return object({{"phase", quote(name(engine->phase(), phases))},
+                   {"requestId", id ? quote(number(id)) : "null"},
+                   {"groupId", receipt != receipts.end() && receipt->groupId ? number(receipt->groupId) : "null"},
+                   {"executionId", plan ? quote(number(plan->executionId)) : "null"},
+                   {"lastExecutionId", quote(number(engine->state().lastExecutionId))}});
 }
 
 template <typename T>
@@ -873,7 +915,8 @@ Response handleApi(const Request& request, const ApiContext& context) try {
                                  {"runtimeSaveFailed", boolean(irrigation.runtimeSaveFailed())},
                                  {"irrigationHistoryWriteFailed", boolean(irrigation.historyWriteFailed())},
                                  {"monitoringHistoryWriteFailed", boolean(scheduler_.monitoring().historyWriteFailed())},
-                                 {"historyMounted", context.status.historyMounted ? boolean(*context.status.historyMounted) : "null"}})};
+                                 {"historyMounted", context.status.historyMounted ? boolean(*context.status.historyMounted) : "null"},
+                                 {"irrigationTrace", irrigationTrace(engine)}})};
         }
         if (path == "/history/irrigation") {
             std::optional<ExecutionId> before;

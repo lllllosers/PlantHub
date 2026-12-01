@@ -3,6 +3,7 @@
 #include "platform/storage/SnapshotCodec.h"
 
 #include <atomic>
+#include <new>
 #include <utility>
 
 namespace planthub::platform {
@@ -17,11 +18,19 @@ public:
         }
         completion_ = {id, false};
         if (available) {
-            bytes_ = encodeRuntime(snapshot);
+            try {
+                bytes_ = encodeRuntime(snapshot);
+                if (bytes_) lastEncodedSize_ = bytes_->size();
+            } catch (const std::bad_alloc&) {
+                bytes_.reset();
+            }
         }
         state_ = bytes_ ? State::Queued : State::Completed;
         return true;
     }
+
+    // 仅提交者上下文访问，后台写任务不读写此信息。
+    std::optional<std::size_t> lastEncodedSize() const { return lastEncodedSize_; }
 
     template <typename Write>
     void write(Write persist) {
@@ -48,6 +57,7 @@ private:
     enum class State : std::uint32_t { Idle, Copying, Queued, Writing, Completed, Taking };
     std::atomic<State> state_{State::Idle};
     std::optional<SnapshotBytes> bytes_;
+    std::optional<std::size_t> lastEncodedSize_;
     application::SaveCompletion completion_{};
 };
 

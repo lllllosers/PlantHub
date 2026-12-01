@@ -1,5 +1,7 @@
 #include "application/services/IrrigationService.h"
 
+#include <new>
+
 #include <utility>
 
 namespace planthub::application {
@@ -184,6 +186,7 @@ core::Decision IrrigationService::requestGate(core::RequestId id) const {
         // 已有凭据交给 Core 核对。可靠保存的限制继续约束新请求。
         return {};
     }
+    if (saveFailed_) return {core::Rejection::SaveFailed};
     if (!pump_.outputAvailable()) {
         return {core::Rejection::OutputDisabled};
     }
@@ -249,7 +252,7 @@ bool IrrigationService::unlockFault() {
 
 bool IrrigationService::canConfigure() const {
     return boot_ == BootStatus::Ready && engine_->phase() == core::Phase::Idle && !engine_->groupActive() &&
-           engine_->stateReliable() && !purging_ && eventsDrained_ && pump_.allPumpsVerifiedOff();
+           engine_->stateReliable() && !saveFailed_ && !purging_ && eventsDrained_ && pump_.allPumpsVerifiedOff();
 }
 
 bool IrrigationService::retryDue(core::MonotonicMs now) const {
@@ -300,19 +303,41 @@ void IrrigationService::beginSave(core::MonotonicMs now) {
     if (saving_ || !retryDue(now)) {
         return;
     }
-    auto draft = engine_->beginSave(metadataChanged_);
-    if (!draft) {
-        return;
-    }
-    RuntimeSnapshot snapshot{std::move(draft->state), {}, initializingSnapshot_};
-    for (const auto& entry : retained_) {
-        if (endedReceipt(snapshot.critical, entry.persisted.requestId)) {
-            snapshot.receiptRetention.push_back(entry.persisted);
+    try {
+        auto draft = engine_->beginSave(metadataChanged_);
+        if (!draft) return;
+        auto& pending = saving_.emplace();
+        pending.id = draft->id;
+        auto& snapshot = pending.snapshot;
+        snapshot.critical = std::move(draft->state);
+        snapshot.initializing = initializingSnapshot_;
+        // 在提交前保证确认后的保留元数据录入不再分配。
+        const auto count = snapshot.critical.manualReceipts.size();
+        if (retained_.capacity() < count) {
+            retained_.reserve(std::max(count, std::min(core::CriticalState::maxManualReceipts, 2 * retained_.capacity())));
         }
+        snapshot.receiptRetention.reserve(retained_.size());
+        for (const auto& entry : retained_) {
+            if (endedReceipt(snapshot.critical, entry.persisted.requestId)) {
+                snapshot.receiptRetention.push_back(entry.persisted);
+            }
+        }
+        store_.startSave(pending.id, snapshot);
+        metadataChanged_ = false;
+    } catch (const std::bad_alloc&) {
+        if (saving_) {
+            engine_->finishSave(saving_->id, false);
+            saving_.reset();
+        }
+        saveFailure(now);
     }
-    saving_ = PendingSave{draft->id, std::move(snapshot)};
-    metadataChanged_ = false;
-    store_.startSave(saving_->id, saving_->snapshot);
+}
+
+void IrrigationService::saveFailure(core::MonotonicMs now) {
+    saveFailed_ = true;
+    lastFailureMs_ = now;
+    if (engine_->phase() == core::Phase::Preparing || engine_->phase() == core::Phase::AwaitingStart ||
+        engine_->phase() == core::Phase::Running) stopAll();
 }
 
 void IrrigationService::finishSave() {
@@ -323,15 +348,10 @@ void IrrigationService::finishSave() {
     }
     const auto now = clock_.now();
     observeRetentionClock(now);
-    saveFailed_ = !completion->reliable;
-    if (saveFailed_) {
-        lastFailureMs_ = now.monotonicMs;
-        if (engine_->phase() == core::Phase::Preparing || engine_->phase() == core::Phase::AwaitingStart ||
-            engine_->phase() == core::Phase::Running) {
-            stopAll();
-        }
+    if (!completion->reliable) {
+        saveFailure(now.monotonicMs);
     } else {
-        confirmed_ = saving_->snapshot.critical;
+        saveFailed_ = false;
         lastFailureMs_.reset();
         purging_ = false;
         if (engine_->stateReliable()) {
@@ -342,6 +362,7 @@ void IrrigationService::finishSave() {
             resumePending_ = false;
             unlockPending_.reset();
         }
+        confirmed_ = std::move(saving_->snapshot.critical);
     }
     saving_.reset();
 }

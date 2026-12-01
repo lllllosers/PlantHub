@@ -21,6 +21,7 @@ public:
     std::optional<StationConfigResult> lastStationResult() const { return lastStationResult_; }
 
 private:
+    enum class Read { Waiting, Received, TooLarge };
     struct StationChange {
         std::optional<std::uint64_t> authorization;
         std::string ssid;
@@ -28,6 +29,7 @@ private:
     };
 
     web::Interface currentInterface() const;
+    Read receive();
     void closeClient();
     void dispatch(const web::HttpInput& input);
     void reply(web::Response response);

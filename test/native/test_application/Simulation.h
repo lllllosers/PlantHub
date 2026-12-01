@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deque>
+#include <new>
 #include <utility>
 
 #include <unity.h>
@@ -76,6 +77,7 @@ struct TestRuntimeStore : RuntimeStateStore {
         return stored;
     }
     void startSave(SaveId id, const RuntimeSnapshot& snapshot) override {
+        if (std::exchange(failAllocation, false)) throw std::bad_alloc{};
         TEST_ASSERT_FALSE(inProgress.has_value());
         inProgress = {id, snapshot};
         ++writes;
@@ -107,6 +109,7 @@ struct TestRuntimeStore : RuntimeStateStore {
     std::optional<std::pair<SaveId, RuntimeSnapshot>> inProgress;
     std::deque<SaveCompletion> results;
     bool automatic = true;
+    bool failAllocation = false;
     int reads = 0;
     int writes = 0;
 };

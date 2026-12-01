@@ -47,7 +47,8 @@ struct Services {
     application::IrrigationScheduler scheduler{capabilities(), deviceClock, sensors, pumpController(),
                                                config, runtime, history};
     platform::DeviceWeb web{scheduler, deviceClock, network, pumpController(), history};
-    platform::DeviceConsole console{scheduler, bus, sensors, pumpController(), network, deviceClock, history, web};
+    platform::DeviceConsole console{scheduler, bus, sensors, pumpController(), network, deviceClock, history, web,
+                                    runtime};
     std::optional<core::MonotonicMs> lastTick;
 };
 

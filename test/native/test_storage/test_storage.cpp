@@ -503,6 +503,7 @@ void test_one_save_owns_bytes_until_its_original_completion_is_taken() {
     RuntimeSave saves;
     auto snapshot = typicalRuntime();
     TEST_ASSERT_TRUE(saves.submit(highExecution, snapshot, true));
+    TEST_ASSERT_TRUE(saves.lastEncodedSize() == encodeRuntime(snapshot)->size());
     snapshot.critical.lastExecutionId = 42;
     TEST_ASSERT_FALSE(saves.submit(2, snapshot, true));
     TEST_ASSERT_FALSE(saves.poll().has_value());
@@ -675,7 +676,38 @@ void test_capacity_fixtures_measure_formal_encoding() {
     TEST_MESSAGE(report);
     TEST_ASSERT_TRUE(maxBytes->size() < maxRuntimeBytes);
 
-    const auto expanded = *encodeConfig(completeConfig(12));
+    auto mixed = maxState;
+    mixed.critical.manualReceipts.resize(14);
+    mixed.receiptRetention.resize(14);
+    for (RequestId index = 14; index < 24; ++index) {
+        auto next = maxState.critical.manualReceipts.front();
+        next.requestId = highRequest + index;
+        if (index == 14) next.doses.resize(4);
+        else {
+            next.groupId = 0;
+            next.doses.resize(1);
+        }
+        mixed.receiptRetention.push_back({next.requestId, highUtc});
+        mixed.critical.manualReceipts.push_back(std::move(next));
+    }
+    TEST_ASSERT_EQUAL_UINT(CriticalState::receiptByteBudget, mixed.critical.receiptBudgetUsed());
+    TEST_ASSERT_TRUE(mixed.critical.fitsReceipts());
+    TEST_ASSERT_FALSE(mixed.critical.fitsReceipts(1));
+    const auto mixedBytes = encodeRuntime(mixed);
+    TEST_ASSERT_TRUE(mixedBytes.has_value());
+    TEST_ASSERT_TRUE(decodeRuntime(*mixedBytes).snapshot->critical.fitsReceipts());
+
+    ConfigSnapshot largest{simulation::twoPlants(), {2, 2, 2, 2, 1}};
+    auto remaining = maxConfigBytes - encodeConfig(largest)->size();
+    while (remaining >= 9) {
+        const auto size = std::min<std::size_t>(255, remaining - 8);
+        largest.config.plants.push_back({++largest.allocated.plants, std::string(size, 'a'), false, {}, {}});
+        remaining -= size + 8;
+    }
+    largest.config.plants.front().name.append(remaining, 'a');
+    TEST_ASSERT_TRUE(validateConfig(largest.config, simulation::channels()).error == ConfigError::None);
+    const auto expanded = *encodeConfig(largest);
+    TEST_ASSERT_EQUAL_UINT(maxConfigBytes, expanded.size());
     StorageImage flash;
     SnapshotTransaction tx;
     TEST_ASSERT_TRUE(tx.provision(flash));
@@ -693,8 +725,18 @@ void test_capacity_fixtures_measure_formal_encoding() {
     };
     TEST_ASSERT_TRUE(tx.save(flash, Kind::Config, expanded));
     TEST_ASSERT_EQUAL_UINT(2 * expanded.size() + maxBytes->size(), payloadBytes());
-    TEST_ASSERT_TRUE(tx.save(flash, Kind::Runtime, *maxBytes));
-    TEST_ASSERT_EQUAL_UINT(expanded.size() + 2 * maxBytes->size(), payloadBytes());
+    TEST_ASSERT_TRUE(tx.save(flash, Kind::Runtime, *mixedBytes));
+    TEST_ASSERT_EQUAL_UINT(expanded.size() + maxBytes->size() + mixedBytes->size(), payloadBytes());
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        TEST_ASSERT_TRUE(tx.save(flash, Kind::Runtime, *encodeRuntime(withoutReceipts)));
+        TEST_ASSERT_TRUE(tx.loadRuntime(flash).snapshot->critical.manualReceipts.empty());
+        TEST_ASSERT_TRUE(tx.save(flash, Kind::Runtime, *mixedBytes));
+        TEST_ASSERT_EQUAL_UINT(24, tx.loadRuntime(flash).snapshot->critical.manualReceipts.size());
+    }
+    char limits[128];
+    std::snprintf(limits, sizeof(limits), "Mixed maximum: requests=24 budget=%zu runtime=%zu config=%zu",
+        mixed.critical.receiptBudgetUsed(), mixedBytes->size(), expanded.size());
+    TEST_MESSAGE(limits);
 }
 
 }  // namespace

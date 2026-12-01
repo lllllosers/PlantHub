@@ -135,6 +135,14 @@ private:
 
 }  // namespace
 
+std::optional<NvsSpace> nvsSpace() {
+    std::unique_lock<std::mutex> lock(transactions, std::try_to_lock);
+    if (!lock.owns_lock() || nvsInitResult != ESP_OK) return {};
+    nvs_stats_t stats{};
+    if (nvs_get_stats("nvs", &stats) != ESP_OK) return {};
+    return NvsSpace{stats.used_entries, stats.available_entries, stats.total_entries};
+}
+
 bool provisionNewStorage() {
     std::lock_guard<std::mutex> lock(transactions);
     NvsStorage storage(NVS_READWRITE);
@@ -240,7 +248,7 @@ bool NvsConfigStore::save(const ConfigSnapshot& snapshot) {
 
 NvsRuntimeStateStore::NvsRuntimeStateStore() {
     stopped_ = xSemaphoreCreateBinary();
-    if (!stopped_ || xTaskCreate(workerEntry, "ph-nvs", 6144, this, tskIDLE_PRIORITY + 1, &worker_) != pdPASS) {
+    if (!stopped_ || xTaskCreate(workerEntry, "ph-nvs", stackBytes, this, tskIDLE_PRIORITY + 1, &worker_) != pdPASS) {
         worker_ = nullptr;
         ESP_LOGE(tag, "could not start NVS worker");
     }

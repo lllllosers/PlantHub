@@ -723,6 +723,10 @@ function renderRequest(zone) {
            (item.rejection === 'save_failed' && irrigation?.runtimeSaveFailed))) {
     message = '上次操作未执行 · ' + explain({ message: item.rejection });
   }
+  if (item?.unknown && !item.acknowledged && item.body.requestId) {
+    message += ' 原请求编号 ' + item.body.requestId +
+      (item.body.groupId == null ? '。' : '，分组编号 ' + item.body.groupId + '。');
+  }
   feedback($('.request-feedback', form), message, tone);
 }
 
@@ -873,7 +877,14 @@ async function settingsPage(version) {
         ${detail('账本保存', diagnostics.runtimeSaveFailed ? '出现错误' : '无错误')}
         ${diagnostics.historyMounted == null ? '' : detail('历史存储', diagnostics.historyMounted ? '已挂载' : '不可用')}
         ${detail('灌溉历史写入', diagnostics.irrigationHistoryWriteFailed ? '出现错误' : '无错误')}
-        ${detail('监测历史写入', diagnostics.monitoringHistoryWriteFailed ? '出现错误' : '无错误')}</dl>`;
+        ${detail('监测历史写入', diagnostics.monitoringHistoryWriteFailed ? '出现错误' : '无错误')}
+        ${diagnostics.irrigationTrace ? [
+          detail('灌溉阶段', enumText(phaseNames, diagnostics.irrigationTrace.phase)),
+          detail('当前请求编号', diagnostics.irrigationTrace.requestId ?? '—'),
+          detail('当前分组编号', diagnostics.irrigationTrace.groupId ?? '—'),
+          detail('当前执行编号', diagnostics.irrigationTrace.executionId ?? '—'),
+          detail('最近分配的执行编号', diagnostics.irrigationTrace.lastExecutionId),
+        ].join('') : ''}</dl>`;
     } catch (error) {
       content.textContent = explain(error);
     } finally {

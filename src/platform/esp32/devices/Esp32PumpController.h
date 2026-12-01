@@ -13,6 +13,7 @@ enum class PumpPolarity { Unconfirmed, ActiveLow, ActiveHigh };
 // 单实例、固件全寿命。启动只由任务控制，截止中断和优先停止均可直接关输出。
 class Esp32PumpController final : public application::PumpController {
 public:
+    static constexpr std::uint32_t stackBytes = 4096;
     Esp32PumpController(PumpPolarity polarity, const application::Clock& clock)
         : polarity_(polarity), clock_(clock) {}
     Esp32PumpController(const Esp32PumpController&) = delete;
@@ -25,6 +26,9 @@ public:
     void priorityStop(core::StopRequest request) override;
     bool allPumpsVerifiedOff() const override;
     std::optional<application::PumpEvent> pollEvent() override;
+    std::optional<std::size_t> minimumStackBytes() const {
+        return task_ ? std::optional<std::size_t>{uxTaskGetStackHighWaterMark(task_)} : std::nullopt;
+    }
 
 private:
     friend class PumpExecution;

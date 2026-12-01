@@ -57,7 +57,7 @@ extern "C" void IRAM_ATTR __wrap_esp_ipc_isr_stall_abort() {
 namespace planthub::platform {
 
 void Esp32PumpController::begin() {
-    if (!task_ && xTaskCreatePinnedToCore(runTask, "ph-pump", 4096, this, configMAX_PRIORITIES - 3, &task_, 1) != pdPASS) {
+    if (!task_ && xTaskCreatePinnedToCore(runTask, "ph-pump", stackBytes, this, configMAX_PRIORITIES - 3, &task_, 1) != pdPASS) {
         portENTER_CRITICAL(&exchangeLock_);
         execution_.ready(false);
         portEXIT_CRITICAL(&exchangeLock_);

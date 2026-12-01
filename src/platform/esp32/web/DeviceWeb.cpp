@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <iterator>
 #include <map>
+#include <new>
 
 namespace planthub::platform {
 namespace {
@@ -100,7 +101,22 @@ void DeviceWeb::closeClient() {
     }
 }
 
-void DeviceWeb::service() {
+// 接收缓冲区须在解析及业务路由开始前退出栈帧。
+[[gnu::noinline]] DeviceWeb::Read DeviceWeb::receive() {
+    char buffer[1024];
+    const auto count = ::recv(_currentClient.fd(), buffer, sizeof(buffer), MSG_DONTWAIT);
+    if (count <= 0) {
+        if (count == 0 || (errno != EWOULDBLOCK && errno != EAGAIN)) closeClient();
+        return Read::Waiting;
+    }
+    const auto size = static_cast<std::size_t>(count);
+    const bool fits = input_.size() + size <= headerLimit + web::maxBody + 4;
+    if (fits) input_.append(buffer, size);
+    mbedtls_platform_zeroize(buffer, size);
+    return fits ? Read::Received : Read::TooLarge;
+}
+
+void DeviceWeb::service() try {
     const auto now = Esp32Clock::monotonicMs();
     if (setupAuthorization_ && network_.provisioningAuthorization(now) != setupAuthorization_) {
         setupAuthorization_.reset();
@@ -124,18 +140,11 @@ void DeviceWeb::service() {
     }
 
     if (!responseHeader_.length()) {
-        char buffer[1024];
-        const auto count = ::recv(_currentClient.fd(), buffer, sizeof(buffer), MSG_DONTWAIT);
-        if (count <= 0) {
-            if (count == 0 || (errno != EWOULDBLOCK && errno != EAGAIN)) closeClient();
-            return;
-        }
-        if (input_.size() + static_cast<std::size_t>(count) > headerLimit + web::maxBody + 4) {
-            mbedtls_platform_zeroize(buffer, static_cast<std::size_t>(count));
+        const auto received = receive();
+        if (received == Read::Waiting) return;
+        if (received == Read::TooLarge) {
             reply(web::httpError(413, "request_too_large"));
         } else {
-            input_.append(buffer, static_cast<std::size_t>(count));
-            mbedtls_platform_zeroize(buffer, static_cast<std::size_t>(count));
             auto request = web::parseHttp(input_, headerLimit);
             if (!request) return;
             if (request->error) reply(std::move(*request->error));
@@ -166,6 +175,9 @@ void DeviceWeb::service() {
         if (pending_) applyAt_ = Esp32Clock::monotonicMs() + 250;
         closeClient();
     }
+} catch (const std::bad_alloc&) {
+    // 连接断开保留原请求语义，继续由常规调度处理已受理的操作。
+    closeClient();
 }
 
 void DeviceWeb::prepare(int code, const char* type, std::size_t size) {

@@ -5,9 +5,11 @@
 #include "platform/esp32/storage/NvsStores.h"
 
 #include <HWCDC.h>
+#include <esp_app_desc.h>
 #include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_psram.h>
+#include <esp_system.h>
 
 namespace planthub::platform {
 namespace {
@@ -66,8 +68,21 @@ void testPsram(Print& out) {
 }
 
 constexpr char commands[] =
-    "COMMANDS: STATUS | PSRAM TEST | I2C SCAN | SENSORS READ | AP START <password> | AP STOP | "
+    "COMMANDS: STATUS | RESOURCE STATUS | PSRAM TEST | I2C SCAN | SENSORS READ | AP START <password> | AP STOP | "
     "PROVISION NEW STORAGE | FORMAT NEW LITTLEFS";
+
+void stackStatus(Print& out, const char* name, std::size_t capacity, std::optional<std::size_t> minimum) {
+    out.printf("STACK task=%s capacity_bytes=%u min_free_bytes=", name, static_cast<unsigned>(capacity));
+    if (minimum && *minimum <= capacity) out.printf("%u\n", static_cast<unsigned>(*minimum));
+    else out.println("-");
+}
+
+void heapStatus(Print& out, const char* name, std::uint32_t caps) {
+    out.printf("HEAP type=%s free_bytes=%u min_free_bytes=%u largest_bytes=%u\n", name,
+        static_cast<unsigned>(heap_caps_get_free_size(caps)),
+        static_cast<unsigned>(heap_caps_get_minimum_free_size(caps)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(caps)));
+}
 
 }  // namespace
 
@@ -94,11 +109,14 @@ void DeviceConsole::status(Print& out) {
     constexpr const char* fsAuthNames[]{"none", "pending", "complete", "unavailable"};
     const auto free = history_.availableBytes();
     const auto& irrigation = app_.irrigation();
+    const auto auth = irrigation.bootStatus() == BootStatus::Ready
+        ? (irrigation.runtimeSaveFailed() ? StorageAuthorization::Unavailable : StorageAuthorization::Initialized)
+        : storageAuthorization();
     out.printf("STORAGE boot=%s config=%s ledger=%s nvs_auth=%s littlefs=%s fs_auth=%s free_bytes=",
                bootNames[static_cast<unsigned>(irrigation.bootStatus())],
                loadNames[static_cast<unsigned>(app_.configuration().loadStatus())],
                loadNames[static_cast<unsigned>(irrigation.runtimeLoadStatus())],
-               authNames[static_cast<unsigned>(storageAuthorization())], esp_err_to_name(history_.mountError()),
+               authNames[static_cast<unsigned>(auth)], esp_err_to_name(history_.mountError()),
                fsAuthNames[static_cast<unsigned>(historyAuthorization())]);
     if (free) { out.printf("%u\n", static_cast<unsigned>(*free)); } else { out.println("-"); }
 
@@ -125,6 +143,41 @@ void DeviceConsole::status(Print& out) {
     out.printf("I2C initialized=%s ADS1115_0x%02X_ack=%s SHT31_0x%02X_ack=%s\n", bus_.ready() ? "yes" : "no",
                board::ads1115Address, bus_.probe(board::ads1115Address) == 0 ? "yes" : "no",
                board::sht31CandidateAddress, bus_.probe(board::sht31CandidateAddress) == 0 ? "yes" : "no");
+}
+
+void DeviceConsole::resources(Print& out) {
+    char elf[17]{};
+    esp_app_get_elf_sha256(elf, sizeof(elf));
+    const auto now = clock_.now();
+    out.printf("RESOURCE elf=%s reset_reason=%u uptime_ms=%llu\n", elf, static_cast<unsigned>(esp_reset_reason()),
+        static_cast<unsigned long long>(now.monotonicMs));
+    stackStatus(out, "loopTask", getArduinoLoopTaskStackSize(), uxTaskGetStackHighWaterMark(nullptr));
+    stackStatus(out, "ph-nvs", NvsRuntimeStateStore::stackBytes, runtime_.minimumStackBytes());
+    stackStatus(out, "ph-pump", Esp32PumpController::stackBytes, pumps_.minimumStackBytes());
+    heapStatus(out, "internal8", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (esp_psram_is_initialized()) heapStatus(out, "psram8", MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    else out.println("HEAP type=psram8 unavailable");
+    if (const auto space = nvsSpace()) {
+        out.printf("NVS used_entries=%u available_entries=%u total_entries=%u\n", static_cast<unsigned>(space->used),
+            static_cast<unsigned>(space->available), static_cast<unsigned>(space->total));
+    } else out.println("NVS unavailable");
+    const auto& irrigation = app_.irrigation();
+    const auto* engine = irrigation.coreStatus();
+    const auto* confirmed = irrigation.confirmedState();
+    out.printf("LEDGER reliable=%s save_failed=%s last_encoded_bytes=",
+        confirmed && engine && engine->stateReliable() && !irrigation.runtimeSaveFailed() ? "yes" : "no",
+        irrigation.runtimeSaveFailed() ? "yes" : "no");
+    if (const auto encoded = runtime_.lastEncodedSize()) out.printf("%u\n", static_cast<unsigned>(*encoded));
+    else out.println("-");
+    if (!engine) {
+        out.println("RECEIPTS unavailable");
+        return;
+    }
+    out.printf("RECEIPTS count=%u max_count=%u budget_bytes=%u max_budget_bytes=%u\n",
+        static_cast<unsigned>(engine->state().manualReceipts.size()),
+        static_cast<unsigned>(core::CriticalState::maxManualReceipts),
+        static_cast<unsigned>(engine->state().receiptBudgetUsed()),
+        static_cast<unsigned>(core::CriticalState::receiptByteBudget));
 }
 
 void DeviceConsole::service() {
@@ -208,6 +261,7 @@ void DeviceConsole::sample(Print& out) {
 void DeviceConsole::command(Stream& out, std::string_view line) {
     if (line == "HELP") { out.println(commands); return; }
     if (line == "STATUS") { status(out); return; }
+    if (line == "RESOURCE STATUS") { resources(out); return; }
     if (line == "AP STOP") {
         out.println(network_.stopProvisioning(Esp32Clock::monotonicMs()) ? "OK AP STOPPED" : "ERR AP STOP FAILED");
         return;

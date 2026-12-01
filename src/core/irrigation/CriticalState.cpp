@@ -95,12 +95,18 @@ bool Irrigation::available() const {
 bool CriticalState::fitsReceipts(std::size_t additionalDoses) const {
     if (manualReceipts.size() > maxManualReceipts || additionalDoses > maxTrackedZones ||
         (additionalDoses && manualReceipts.size() == maxManualReceipts)) return false;
-    std::size_t bytes = additionalDoses ? receiptBytes(additionalDoses) : 0;
+    const auto additional = additionalDoses ? receiptBytes(additionalDoses) : 0;
+    return receiptBudgetUsed() <= receiptByteBudget - additional;
+}
+
+std::size_t CriticalState::receiptBudgetUsed() const {
+    if (manualReceipts.size() > maxManualReceipts) return receiptByteBudget + 1;
+    std::size_t bytes = 0;
     for (const auto& receipt : manualReceipts) {
-        if (receipt.doses.size() > maxTrackedZones) return false;
+        if (receipt.doses.size() > maxTrackedZones) return receiptByteBudget + 1;
         bytes += receiptBytes(receipt.doses.size());
     }
-    return bytes <= receiptByteBudget;
+    return bytes;
 }
 
 bool Irrigation::validState() const {
@@ -219,9 +225,10 @@ std::optional<SaveDraft> Irrigation::beginSave(bool metadataChanged) {
         saveFailed_ = true;
         return std::nullopt;
     }
+    SaveDraft draft{lastSaveId_ + 1, state_};
     inFlight_ = ++lastSaveId_;
     dirty_ = false;
-    return SaveDraft{*inFlight_, state_};
+    return draft;
 }
 
 bool Irrigation::finishSave(SaveId id, bool reliable) {

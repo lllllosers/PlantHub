@@ -61,6 +61,7 @@ private:
     void drive(core::ClockSample now);
     void beginSave(core::MonotonicMs now);
     void finishSave();
+    void saveFailure(core::MonotonicMs now);
     void trackReliableEnds(const RuntimeSnapshot& snapshot, core::ClockSample now);
     void expireReceipts(core::ClockSample now);
     core::Decision requestGate(core::RequestId id) const;

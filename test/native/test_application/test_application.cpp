@@ -833,6 +833,42 @@ void test_request_lookup_waits_for_reliable_boot_recovery() {
     TEST_ASSERT_EQUAL_UINT64(1, reboot.irrigation().coreStatus()->state().lastExecutionId);
 }
 
+void test_save_allocation_failure_denies_output_and_keeps_original_receipt() {
+    Rig device;
+    device.configure();
+    expect(Rejection::None, device.irrigation().requestGroup(88, 1, {10, 20}));
+    const web::ApiContext context{device.app, device.clock, device.app.capabilities(), {true},
+        {"device", "sntp", "online", "192.0.2.1", "none", {}, {}, true}, {}, nullptr};
+    const auto writes = device.runtime.writes;
+    for (int i = 0; i < 3; ++i) {
+        const auto trace = web::handleApi({"GET", "/api/v1/diagnostics", ""}, context);
+        TEST_ASSERT_EQUAL(200, trace.status);
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, trace.body.find(
+            "\"irrigationTrace\":{\"phase\":\"preparing\",\"requestId\":\"88\",\"groupId\":1,\"executionId\":\"1\""));
+    }
+    TEST_ASSERT_EQUAL(writes, device.runtime.writes);
+    TEST_ASSERT_EQUAL(0, device.pump.permits.size());
+    TEST_ASSERT_TRUE(device.history.irrigation.empty());
+    device.runtime.failAllocation = true;
+    device.tick(3);
+    TEST_ASSERT_TRUE(device.irrigation().runtimeSaveFailed());
+    TEST_ASSERT_TRUE(device.irrigation().automaticPaused());
+    TEST_ASSERT_FALSE(device.irrigation().resumeAutomatic());
+    expect(Rejection::Duplicate, device.irrigation().requestGroup(88, 1, {10, 20}));
+    expect(Rejection::SaveFailed, device.irrigation().requestManual(89, {2, 10}));
+    TEST_ASSERT_TRUE(device.pump.permits.empty());
+    TEST_ASSERT_EQUAL(writes, device.runtime.writes);
+    device.advance(1'000, 5);
+    TEST_ASSERT_FALSE(device.irrigation().runtimeSaveFailed());
+    TEST_ASSERT_TRUE(device.pump.permits.empty());
+    const auto saved = web::handleApi({"GET", "/api/v1/irrigation/requests?requestId=88", ""}, context);
+    TEST_ASSERT_EQUAL(200, saved.status);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, saved.body.find("\"stage\":\"ended\""));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, saved.body.find("\"result\":\"stopped\""));
+    TEST_ASSERT_EQUAL(1, device.history.irrigation.size());
+    TEST_ASSERT_TRUE(device.history.irrigation.front().actualDurationMs == 0);
+}
+
 void test_reboot_uses_confirmed_end_utc_without_aging_recovered_incomplete_request() {
     Rig device;
     device.configure();
@@ -1110,6 +1146,7 @@ int main() {
     RUN_TEST(test_reboot_preserves_receipts_when_saved_time_is_ahead);
     RUN_TEST(test_device_ticket_expiry_and_replay_after_durable_purge);
     RUN_TEST(test_request_lookup_waits_for_reliable_boot_recovery);
+    RUN_TEST(test_save_allocation_failure_denies_output_and_keeps_original_receipt);
     RUN_TEST(test_reboot_uses_confirmed_end_utc_without_aging_recovered_incomplete_request);
     RUN_TEST(test_full_receipt_capacity_allows_sixty_four_reliably_settled_runs);
     RUN_TEST(test_restore_defaults_requires_idle_durable_pause_and_keeps_other_saved_data);

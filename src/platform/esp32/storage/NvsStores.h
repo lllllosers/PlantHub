@@ -9,6 +9,12 @@
 
 namespace planthub::platform {
 
+struct NvsSpace {
+    std::size_t used, available, total;
+};
+
+std::optional<NvsSpace> nvsSpace();
+
 // 首次授权只在配置和账本尚未启用、且确认泵输出关闭时调用。授权后重启恢复。
 bool provisionNewStorage();
 enum class StorageAuthorization { None, Initializing, Initialized, Unavailable };
@@ -27,6 +33,7 @@ private:
 
 class NvsRuntimeStateStore final : public application::RuntimeStateStore {
 public:
+    static constexpr std::uint32_t stackBytes = 6144;
     NvsRuntimeStateStore();
     ~NvsRuntimeStateStore() override;
     NvsRuntimeStateStore(const NvsRuntimeStateStore&) = delete;
@@ -35,6 +42,10 @@ public:
     application::LoadResult<application::RuntimeSnapshot> load() override;
     void startSave(core::SaveId id, const application::RuntimeSnapshot& snapshot) override;
     std::optional<application::SaveCompletion> pollSave() override { return save_.poll(); }
+    std::optional<std::size_t> lastEncodedSize() const { return save_.lastEncodedSize(); }
+    std::optional<std::size_t> minimumStackBytes() const {
+        return worker_ ? std::optional<std::size_t>{uxTaskGetStackHighWaterMark(worker_)} : std::nullopt;
+    }
 
 private:
     static void workerEntry(void* context);

@@ -52,6 +52,7 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 | 指令 | 用途及条件 |
 | --- | --- |
 | `HELP`、`STATUS` | 查看命令，检查 Flash、PSRAM、泵控是否就绪与空闲、NVS、LittleFS、STA/AP 及 UTC。N16R8 预期 Flash 16777216 B、PSRAM 8388608 B。泵控状态来自固件内部。 |
+| `RESOURCE STATUS` | 按需读取 ELF 标识、复位原因代码、运行毫秒数、loopTask/ph-nvs/ph-pump 栈容量及本次任务历史最小剩余字节、内部及 PSRAM 的 8 位堆、NVS 条目和请求账本。不可用项用 `-` 或 `unavailable`。 |
 | `PSRAM TEST` | 空闲时抽检 64 KiB 两种数据模式，预期 `OK PSRAM TEST bytes=65536 patterns=2`。 |
 | `I2C SCAN`、`SENSORS READ` | 空闲时检查 ADS1115 `0x48`、SHT31 `0x44`、两路 ADC 原始码及估算电压、温湿度及 CRC。 |
 | `AP START <自选 WPA2 密码>`、`AP STOP` | 空闲时开启临时配网热点，密码为 8～63 个可打印 ASCII 字符。开启会暂停自动灌溉，返回热点名称及本次配网码。热点十分钟到期，新配置获址后自动关闭，也可主动关闭。 |
@@ -59,6 +60,34 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 | `FORMAT NEW LITTLEFS` | 仅在负责人确认历史分区从未使用或正在接续同次初始化时使用，且须泵控空闲、自动暂停。预期 `OK LITTLEFS READY`，随后核查 `fs_auth=complete`、挂载 `ESP_OK` 及可用字节。 |
 
 LittleFS 首次操作逐段确认历史分区完全为擦除态，再将 `pending` 授权可靠写入 NVS。非空但未挂载、授权记录不可读、已有可挂载数据或已完成的分区均受保护。遇到 `fs_auth=pending`，确认是同一次授权操作后方可续办。已可挂载时只补记完成，若报告授权读写失败，按 EN 重启复查。挂载失败进入诊断，常规启动始终保留历史数据。
+
+### HW04 转储只读取证
+
+已匹配的 HW04 镜像启用 64 KiB Flash Core Dump，使用 ELF 与 CRC32。复位后仍可能留有转储，也可能因空间不足、转储失败或后续 panic 覆盖而不可用。先保全现场，待负责人单独授权后，仅 USB 供电并断开 12 V 及 MOS 控制线。核对设备与串口。手动按住 BOOT 并轻按 EN 进入 ROM 下载模式会复位主控，丢失当前易失状态。以下命令保持下载模式，esptool 可以在 RAM 运行读出桩，只读取 `0xFF0000` 起的 `0x10000` 字节。
+
+```powershell
+$plantHubPython = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'
+$plantHubPort = Read-Host '输入已核对的串口'
+$evidence = 'backups/diagnostics/M3-C3-A-bff0ed503-6f959c117'
+$dump = Join-Path $evidence ('coredump-hw04-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff') + '.bin')
+if (Test-Path -LiteralPath $dump) { throw '证据文件已存在' }
+& $plantHubPython -m esptool --chip esp32s3 --port $plantHubPort --before no-reset --after no-reset read-flash 0xFF0000 0x10000 $dump
+if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $dump).Length -ne 65536) { throw '转储分区读取不完整' }
+Get-FileHash -LiteralPath $dump -Algorithm SHA256
+```
+
+保留原始分区文件及哈希，转储可能含功耗状态、请求数据及栈内私有信息，存放于 Git 忽略的本地证据目录。使用已安装的 `esp-coredump` 1.18.1 读取 raw 文件，核对声明长度、ESP32-S3、CRC32、ELF Core 段及应用哈希 note。匹配时继续核对异常任务、原因与 HW04 时间线。同一固件可能经历多次崩溃，只有 ELF 匹配仍不足以认定是同一次异常。完整调用栈分析需要可用的 Xtensa GDB。以下命令可离线完成 CRC 和封装检查，若存在应用哈希 note 也会核验 ELF。全擦除态、缺失或校验失败均保留原始文件。
+
+```powershell
+$elf = Join-Path $evidence 'firmware.elf'
+& $plantHubPython -c "import sys; from esp_coredump.corefile.loader import ESPCoreDumpFileLoader; d=ESPCoreDumpFileLoader(sys.argv[1]); assert d.target=='esp32s3'; d.create_corefile(sys.argv[2]); print(d.target, d.core_src.header.tot_len, d.core_elf_file)" $dump $elf
+```
+
+### M3-C3 定向实物验证
+
+综合交付及放行后，先在动力和 MOS 控制线隔离、仅 USB 供电的条件下增量更新实际 APP 槽。核对固件 ELF、Wi-Fi、配置、标定、额度与历史。记录启动和空闲的 `RESOURCE STATUS`，再记录单区、50/100 mL 分组、历史分页、分区状态、Web 诊断及连续结算前后的资源。对照请求编号、分组编号、执行编号和阶段，观察一次正常保留期结束后的可靠清理。容量边界优先用 Native 及模拟器构造，真实设备的极限测试需另行授权并说明历史及额度影响。
+
+栈高水位是任务生命周期内按填充字节统计的历史最小剩余，并包含测量路径自身的栈使用。内部 8 位堆与 PSRAM 8 位堆分别提供当前、历史最小和最大连续块。NVS 条目仅在可获取时报告，最近编码字节数来自本次启动成功编码的快照，落盘可靠性以另列账本状态为准。出现异常重启、栈保护、资源耗尽、可靠保存失败或未知输出时暂停并保全日志、镜像及可能的转储。获准带动力后再验证真实网络与 Flash 争用下的停止，精确时延和启停波形使用示波器或逻辑分析仪。
 
 ## 首次设备 Web 试用
 

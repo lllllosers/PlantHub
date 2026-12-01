@@ -11,20 +11,22 @@
 namespace planthub::platform {
 
 class DeviceWeb;
+class NvsRuntimeStateStore;
 
 class DeviceConsole {
 public:
     DeviceConsole(application::IrrigationScheduler& app, WireSensorBus& bus, application::SensorSource& sensors,
                   Esp32PumpController& pumps, Esp32Network& network, Esp32Clock& clock, LittleFsHistory& history,
-                  DeviceWeb& web)
+                  DeviceWeb& web, const NvsRuntimeStateStore& runtime)
         : app_(app), bus_(bus), sensors_(sensors), pumps_(pumps), network_(network), clock_(clock), history_(history),
-          web_(web) {}
+          web_(web), runtime_(runtime) {}
 
     void begin();
     void service();
 
 private:
     void status(Print& out);
+    void resources(Print& out);
     void command(Stream& out, std::string_view line);
     void read(Stream& port, CommissionLine& parser);
     void scan(Print& out);
@@ -40,6 +42,7 @@ private:
     Esp32Clock& clock_;
     LittleFsHistory& history_;
     DeviceWeb& web_;
+    const NvsRuntimeStateStore& runtime_;
     bool bootReported_ = false;
     std::uint32_t printedStation_ = 0;
     std::optional<StationConfigResult> printedStationResult_;

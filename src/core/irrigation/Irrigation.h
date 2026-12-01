@@ -107,6 +107,7 @@ struct CriticalState {
 
     // PHRT 为每条记录预留完整结束时间元数据，包括尚在执行的请求。
     static constexpr std::size_t receiptBytes(std::size_t doses) { return 33 + 8 * doses; }
+    std::size_t receiptBudgetUsed() const;
     bool fitsReceipts(std::size_t additionalDoses = 0) const;
 
     std::optional<QuotaDate> date;
