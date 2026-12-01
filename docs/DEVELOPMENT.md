@@ -47,7 +47,7 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 ## 首次存储初始化与 H1 诊断
 
-统一固件通过 Arduino UART0 或 ESP32-S3 原生 USB Serial/JTAG（115200，LF）接受维护指令，一条一行，关闭本地回显。获准首次初始化时，仅用 USB 给主控供电，物理断开泵动力及驱动输入。正常升级及重新配网沿用现有数据。
+统一固件通过 Arduino UART0 或 ESP32-S3 原生 USB Serial/JTAG（115200，LF）接受维护指令，一条一行。使用 `& $plantHubPio device monitor -e planthub_rev_b --port $plantHubPort`，由项目监视器配置默认启用本地输入回显。输入配网密码时避免共享录屏或导出终端记录。获准首次初始化时，仅用 USB 给主控供电，物理断开泵动力及驱动输入。正常升级及重新配网沿用现有数据。
 
 | 指令 | 用途及条件 |
 | --- | --- |
@@ -56,36 +56,45 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 | `PSRAM TEST` | 空闲时抽检 64 KiB 两种数据模式，预期 `OK PSRAM TEST bytes=65536 patterns=2`。 |
 | `I2C SCAN`、`SENSORS READ` | 空闲时检查 ADS1115 `0x48`、SHT31 `0x44`、两路 ADC 原始码及估算电压、温湿度及 CRC。 |
 | `AP START <自选 WPA2 密码>`、`AP STOP` | 空闲时开启临时配网热点，密码为 8～63 个可打印 ASCII 字符。开启会暂停自动灌溉，返回热点名称及本次配网码。热点十分钟到期，新配置获址后自动关闭，也可主动关闭。 |
-| `PROVISION NEW STORAGE` | 仅在负责人已确认设备从未投入使用、动力断开、泵控空闲、自动暂停且应用报告 `storage-unavailable` 时使用。预期 `OK NVS AUTHORIZED; REBOOT TO INITIALIZE`，按 EN 后核对授权从 `initializing` 到 `initialized`，应用进入 `ready`。 |
+| `PROVISION NEW STORAGE` | 仅在负责人已确认设备从未投入使用、动力断开、泵控空闲、自动暂停且应用报告 `storage-unavailable` 时使用。预期 `OK NVS AUTHORIZED; REBOOT TO INITIALIZE`，按 RST 后核对授权从 `initializing` 到 `initialized`，应用进入 `ready`。 |
 | `FORMAT NEW LITTLEFS` | 仅在负责人确认历史分区从未使用或正在接续同次初始化时使用，且须泵控空闲、自动暂停。预期 `OK LITTLEFS READY`，随后核查 `fs_auth=complete`、挂载 `ESP_OK` 及可用字节。 |
 
-LittleFS 首次操作逐段确认历史分区完全为擦除态，再将 `pending` 授权可靠写入 NVS。非空但未挂载、授权记录不可读、已有可挂载数据或已完成的分区均受保护。遇到 `fs_auth=pending`，确认是同一次授权操作后方可续办。已可挂载时只补记完成，若报告授权读写失败，按 EN 重启复查。挂载失败进入诊断，常规启动始终保留历史数据。
+LittleFS 首次操作逐段确认历史分区完全为擦除态，再将 `pending` 授权可靠写入 NVS。非空但未挂载、授权记录不可读、已有可挂载数据或已完成的分区均受保护。遇到 `fs_auth=pending`，确认是同一次授权操作后方可续办。已可挂载时只补记完成，若报告授权读写失败，按 RST 重启复查。挂载失败进入诊断，常规启动始终保留历史数据。
+
+### 读取、烧录与备份维护
+
+从仓库根目录用 PlatformIO 专用 Python 执行 `tools/PlantHub-Esptool.py`，其余参数沿用 esptool 命令。交互终端在同一行更新进度，重定向时自动使用低频静态进度。如果终端同一行刷新仍不稳定，在 esptool 参数前加 `--static-progress`。维护入口已核对本机 esptool 5.1.0，操作结果以命令退出状态和摘要校验为准。
+
+新增设备备份按 `backups/01号主控/`、`backups/02号主控/` 等编号归档。先在唯一临时路径完成读取并核对目标长度，再用 `tools/Save-PlantHubBackup.ps1` 指定主控编号、阶段、当前运行固件短哈希和备份类型（`full-flash`、`app0`、`app1`、`coredump`）。命名为 `日期时间_阶段_当前固件短哈希_备份类型.bin`，时间保留毫秒。脚本验证源、临时副本及最终文件的 SHA-256，确认后移除源文件。重名时保留已有文件和源文件。现存历史备份、转储及证据留在 Git 忽略的本地目录。
 
 ### HW04 转储只读取证
 
-HW04 的原始 64 KiB Flash Core Dump 已只读保全，见 [离线核验结论](../hardware/rev-b/README.md#m3-c2-r1-实物阻断)。以下取证步骤留作后续独立授权使用。复位后仍可能留有转储，也可能因空间不足、转储失败或后续 panic 覆盖而不可用。先保全现场，在获准后仅 USB 供电并断开 12 V 及 MOS 控制线。核对设备与串口。手动按住 BOOT 并轻按 EN 进入 ROM 下载模式会复位主控，丢失当前易失状态。以下命令保持下载模式，esptool 可以在 RAM 运行读出桩，只读取 `0xFF0000` 起的 `0x10000` 字节。
+HW04 的原始 64 KiB Flash Core Dump 已只读保全，见 [离线核验结论](../hardware/rev-b/README.md#m3-c2-r1-实物阻断)。以下取证步骤留作后续独立授权使用。复位后仍可能留有转储，也可能因空间不足、转储失败或后续 panic 覆盖而不可用。先保全现场，在获准后仅 USB 供电并断开 12 V 及 MOS 控制线。核对设备与串口。手动按住 BOOT 并轻按 RST 进入 ROM 下载模式会复位主控，丢失当前易失状态。以下命令保持下载模式，esptool 可以在 RAM 运行读出桩，只读取 `0xFF0000` 起的 `0x10000` 字节。
 
 ```powershell
 $plantHubPython = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'
 $plantHubPort = Read-Host '输入已核对的串口'
-$evidence = 'backups/diagnostics/M3-C3-A-bff0ed503-6f959c117'
-$dump = Join-Path $evidence ('coredump-hw04-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff') + '.bin')
-if (Test-Path -LiteralPath $dump) { throw '证据文件已存在' }
-& $plantHubPython -m esptool --chip esp32s3 --port $plantHubPort --before no-reset --after no-reset read-flash 0xFF0000 0x10000 $dump
-if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $dump).Length -ne 65536) { throw '转储分区读取不完整' }
-Get-FileHash -LiteralPath $dump -Algorithm SHA256
+$plantHubDevice = Read-Host '输入主控编号，例如 01'
+$plantHubStage = Read-Host '输入本次阶段，例如 M4'
+$plantHubElfHash = Read-Host '输入设备当前 ELF 哈希前 8 至 16 位'
+$tempDump = [IO.Path]::GetTempFileName()
+& $plantHubPython .\tools\PlantHub-Esptool.py --chip esp32s3 --port $plantHubPort --before no-reset --after no-reset read-flash 0xFF0000 0x10000 $tempDump
+if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $tempDump).Length -ne 65536) { throw "转储分区读取不完整，保留现场文件 $tempDump" }
+$backup = & .\tools\Save-PlantHubBackup.ps1 -SourceFile $tempDump -DeviceNumber $plantHubDevice -Stage $plantHubStage -FirmwareHash $plantHubElfHash -BackupType coredump
+$backup
+$dump = $backup.Path
 ```
 
 保留原始分区文件、对应固件和哈希清单。转储及分析输出可能含请求数据和栈内私有信息，统一存放于 Git 忽略的本地证据目录。以下命令通过已安装的 `esp-coredump` 1.18.1 离线核对声明长度、ESP32-S3、CRC32、ELF Core 封装及可用的应用哈希 note。结合异常任务、程序计数器和现场日志判断关联。出现全擦除态、缺失或校验失败时保留原始文件并记录结果。离线分析达到足以指导验证的结论即可结束。
 
 ```powershell
-$elf = Join-Path $evidence 'firmware.elf'
+$elf = Read-Host '输入与转储对应的归档 firmware.elf 路径'
 & $plantHubPython -c "import sys; from esp_coredump.corefile.loader import ESPCoreDumpFileLoader; d=ESPCoreDumpFileLoader(sys.argv[1]); assert d.target=='esp32s3'; d.create_corefile(sys.argv[2]); print(d.target, d.core_src.header.tot_len, d.core_elf_file)" $dump $elf
 ```
 
 ### M3-C3 定向实物验证
 
-验收镜像沿用功能源码提交 `b54d0d480484afd4226045b348828c62c4221ab6` 的 `planthub_rev_b` 正式构建。仓库根目录下 `backups/firmware/M3-C3-D-b54d0d4/` 在本地保留 `firmware.bin`、`firmware.elf`、`firmware.map` 和 `SHA256SUMS.txt`。待烧录的 BIN 为 **1,407,040 B**，SHA-256 为 `75355fa3d81232bf4497ee7bb8c377069c36f0f3efcff5692c1b3abc2644e9d0`。启动后 `RESOURCE STATUS` 的 ELF 标识应以 `a27107f772f8112b` 开头。
+2026-12-01 已完成 M3-C3 定向实物验收。验收镜像沿用功能源码提交 `b54d0d480484afd4226045b348828c62c4221ab6` 的 `planthub_rev_b` 正式构建。仓库根目录下 `backups/firmware/M3-C3-D-b54d0d4/` 在本地保留 `firmware.bin`、`firmware.elf`、`firmware.map` 和 `SHA256SUMS.txt`。已验收 BIN 为 **1,407,040 B**，SHA-256 为 `75355fa3d81232bf4497ee7bb8c377069c36f0f3efcff5692c1b3abc2644e9d0`。启动后 `RESOURCE STATUS` 的 ELF 标识以 `a27107f772f8112b` 开头。实测结果与保留事项见 [M3-C3 实物验收记录](../hardware/rev-b/README.md#m3-c3-定向实物验收)。以下清单供后续升级与定向复验使用。
 
 1. **升级与数据接续。** 经最终核验及负责人授权，先留存升级前的配置、标定、账本与历史核对值，并确认现有数据备份可恢复。只用 USB 供电，断开 12 V 动力及 MOS 控制线。用 `Get-FileHash -Algorithm SHA256` 核对归档 BIN。使用下节的 `esptool write-flash` 步骤，代入已校验的归档 BIN 与实际启动槽的偏移。原分区 `app0` 为 `0x10000`，`app1` 为 `0x410000`。只写实际 APP 槽，保留 NVS、LittleFS 和分区表。启动后核对 ELF 标识、已存 Wi-Fi、配置、标定、旧历史和额度日期与累计值，确认全局自动暂停。
 2. **HW01 扫描。** 家庭 Wi-Fi 在线时用 `AP START` 开启临时热点。手机访问 `192.168.4.1`，检查自动扫描、手动重扫、SSID、信号与加密状态，短暂离开再连接热点后确认查询恢复和手输入口。用 `AP STOP` 结束并确认家庭 Wi-Fi 保持可用。异常时记录串口 `STATUS` 的 `WIFI SCAN` 行，避开凭据。
@@ -105,7 +114,7 @@ $elf = Join-Path $evidence 'firmware.elf'
    $plantHubPort = Read-Host '输入已核对的 ESP32 串口'
    & $plantHubPio run --disable-auto-clean -e planthub_rev_b
    if ($LASTEXITCODE -ne 0) { throw 'Rev B build failed' }
-   & $plantHubPython -m esptool --chip esp32s3 --port $plantHubPort write-flash 0x10000 .pio/build/planthub_rev_b/firmware.bin
+   & $plantHubPython .\tools\PlantHub-Esptool.py --chip esp32s3 --port $plantHubPort write-flash 0x10000 .pio/build/planthub_rev_b/firmware.bin
    if ($LASTEXITCODE -ne 0) { throw 'Application update failed' }
    ```
 
@@ -114,7 +123,7 @@ $elf = Join-Path $evidence 'firmware.elf'
 4. NTP 就绪后逐路发起符合时限和限额的短时手动灌溉，用万用表核对 GPIO4/5 的启停电平及另一通道保持关闭。分别测试自然截止和全局停止，在 Web 核对状态、历史和结算。断电接入候选 MOS 控制线后重复无泵验证，记录控制端静态电压及电流。万用表无法验证的瞬态波形保留为待验项目。
 5. 经负责人另行确认，接入一台水泵和安全水路进行有人值守的短时灌溉，确保可立即切断 12 V，之后再试另一路。验证手动灌溉、停止、历史和额度后，再受控验证定时、智能及手动分组。失去动力断开条件或发现异常导通时停止试验。访问限可信家庭局域网。
 
-H2-25 已完成基础台架联调。后续试用 M3-C2 时，独立审查及负责人授权后按第 1 步仅更新实际 APP 槽。先保留现有配置并断开动力，接回家庭局域网后刷新页面，核对网络、探头、水泵标定、分区、自动暂停、额度及旧历史。重点复核快捷剂量、分组顺序、定时计划、智能采样进度和设置恢复后的暂停。获准带动力后再查看短时手动执行的进度、人工停止和结算，以及原请求查询和断电恢复。已有 H2-25 台架结果及整机待验边界见 [Rev B 实物记录](../hardware/rev-b/README.md#h2-25-基础软硬件实物联调)。
+H2-25 已完成基础带动力台架联调，M3-C3 已完成独立的无动力定向验收。新版带动力、正式电气连接、实际双泵顺序和整机运行进入 M4。见 [Rev B 实物验收](../hardware/rev-b/README.md#m3-c3-定向实物验收)。
 
 ## Windows 模拟器
 
