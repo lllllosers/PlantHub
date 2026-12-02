@@ -1,4 +1,5 @@
 #include "Simulation.h"
+#include "platform/esp32/web/FirmwareImage.h"
 #include "web/HttpInput.h"
 #include "web/WebAccess.h"
 
@@ -195,6 +196,136 @@ void test_device_web_separates_ap_from_station_and_requires_same_origin_writes()
     const auto large = web::parseHttp("POST /api/v1/network/provision HTTP/1.1\r\nHost: 192.0.2.1\r\n"
         "Content-Type: application/json\r\nContent-Length: 4097\r\n\r\n", 2048);
     TEST_ASSERT_EQUAL(413, large->error->status);
+}
+
+void test_firmware_upload_headers_preserve_regular_body_limit_and_origin_rules() {
+    constexpr std::string_view header = "POST /api/v1/firmware HTTP/1.1\r\nHost: 192.0.2.1\r\n"
+        "Origin: http://192.0.2.1\r\nContent-Type: application/octet-stream\r\nContent-Length: 4194304\r\n\r\n";
+    const auto head = web::parseHttpHead(header, 2048);
+    TEST_ASSERT_TRUE(head.has_value());
+    TEST_ASSERT_FALSE(head->error.has_value());
+    TEST_ASSERT_EQUAL_UINT32(4194304, head->contentLength);
+    TEST_ASSERT_EQUAL_UINT32(header.size(), head->bodyOffset);
+    TEST_ASSERT_TRUE(head->request.body.empty());
+    TEST_ASSERT_TRUE(web::validOrigin(*head, "192.0.2.1", "http://192.0.2.1", true));
+    TEST_ASSERT_FALSE(web::validOrigin(*head, "192.0.2.1", "http://192.0.2.2", true));
+    TEST_ASSERT_FALSE(web::provisioningRoute("POST", "/api/v1/firmware"));
+    TEST_ASSERT_FALSE(web::provisioningRoute("GET", "/api/v1/firmware"));
+    TEST_ASSERT_EQUAL_INT(413, web::parseHttp(header, 2048)->error->status);
+    TEST_ASSERT_EQUAL_INT(400, web::parseHttpHead("POST /api/v1/firmware HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n", 2048)->error->status);
+    TEST_ASSERT_EQUAL_INT(400, web::parseHttpHead("POST /api/v1/firmware HTTP/1.1\r\n"
+        "Content-Length: 390\r\nContent-Length: 400\r\n\r\n", 2048)->error->status);
+}
+
+void test_firmware_stream_requires_valid_complete_image_before_selecting_slot() {
+    using namespace planthub::platform;
+    struct Flash {
+        bool started = false;
+        bool failWrite = false;
+        bool integrity = true;
+        bool selection = true;
+        bool selected = false;
+        std::size_t count = 0;
+        bool begin() { started = true; return true; }
+        bool write(std::string_view bytes) { count += bytes.size(); return !failWrite; }
+        bool verify(std::size_t size) const { return integrity && started && size == count; }
+        bool select() { selected = selection; return selection; }
+    };
+    std::string image(512, '\0');
+    image[0] = static_cast<char>(0xe9);
+    image[1] = 2;
+    image[12] = 9;
+    image[23] = 1;
+    image[28] = static_cast<char>(0x80);
+    image[29] = 1;
+    image.replace(firmwareAppDescriptorOffset, 4, "\x32\x54\xcd\xab", 4);
+    image[firmwareElfShaOffset] = 'H';
+    const FirmwareDescriptor descriptor;
+    image.replace(firmwareProductOffset, sizeof(descriptor), reinterpret_cast<const char*>(&descriptor),
+                  sizeof(descriptor));
+
+    Flash flash;
+    FirmwareStream stream(image.size());
+    const std::string_view bytes(image);
+    TEST_ASSERT_TRUE(stream.append(bytes.substr(0, 128), flash) == FirmwareResult::Ok);
+    TEST_ASSERT_FALSE(flash.started);
+    TEST_ASSERT_TRUE(stream.append(bytes.substr(128, 256), flash) == FirmwareResult::Ok);
+    TEST_ASSERT_TRUE(flash.started);
+    TEST_ASSERT_TRUE(stream.finish(flash) == FirmwareResult::Length);
+    TEST_ASSERT_FALSE(flash.selected);
+    TEST_ASSERT_TRUE(stream.append(bytes.substr(383), flash) == FirmwareResult::Length);
+    TEST_ASSERT_TRUE(stream.append(bytes.substr(384), flash) == FirmwareResult::Ok);
+    TEST_ASSERT_EQUAL_STRING(descriptor.version, stream.identity().version.data());
+    flash.integrity = false;
+    TEST_ASSERT_TRUE(stream.finish(flash) == FirmwareResult::Image);
+    TEST_ASSERT_FALSE(flash.selected);
+    flash.integrity = true;
+    flash.selection = false;
+    TEST_ASSERT_TRUE(stream.finish(flash) == FirmwareResult::Select);
+    TEST_ASSERT_FALSE(flash.selected);
+    flash.selection = true;
+    TEST_ASSERT_TRUE(stream.finish(flash) == FirmwareResult::Ok);
+    TEST_ASSERT_TRUE(flash.selected);
+
+    Flash failing;
+    failing.failWrite = true;
+    FirmwareStream rejected(image.size());
+    TEST_ASSERT_TRUE(rejected.append(bytes, failing) == FirmwareResult::Write);
+    TEST_ASSERT_TRUE(rejected.finish(failing) == FirmwareResult::Length);
+    TEST_ASSERT_FALSE(failing.selected);
+
+    for (const auto offset : {std::size_t{0}, std::size_t{12}, firmwareAppDescriptorOffset, firmwareProductOffset}) {
+        auto invalid = image;
+        invalid[offset] = 0;
+        Flash untouched;
+        FirmwareStream wrong(invalid.size());
+        TEST_ASSERT_TRUE(wrong.append(invalid, untouched) == FirmwareResult::Image);
+        TEST_ASSERT_FALSE(untouched.started);
+        TEST_ASSERT_FALSE(untouched.selected);
+    }
+}
+
+void test_firmware_maintenance_requires_durable_pause_and_preserves_priority_stop() {
+    Rig device;
+    auto config = twoPlants();
+    config.zones[0].rule.mode = AutoMode::Scheduled;
+    config.zones[0].rule.schedule = {{301, 10}};
+    config.zones[1].rule.mode = AutoMode::Smart;
+    device.configure(config);
+    auto& service = device.irrigation();
+    expect(Rejection::None, service.requestManual(11, {1, 10}));
+    TEST_ASSERT_FALSE(service.beginFirmwareMaintenance());
+    device.tick(3);
+    device.finishPlanned();
+    device.runtime.automatic = false;
+    TEST_ASSERT_TRUE(service.beginFirmwareMaintenance());
+    TEST_ASSERT_FALSE(service.beginFirmwareMaintenance());
+    TEST_ASSERT_FALSE(service.firmwareMaintenanceReady());
+    TEST_ASSERT_FALSE(service.idleForMaintenance());
+    expect(Rejection::Busy, service.requestManual(12, {1, 10}));
+    expect(Rejection::Busy, service.requestGroup(13, 1, {10, 10}));
+    expect(ConfigChange::Busy, device.app.replaceConfiguration(config));
+    TEST_ASSERT_FALSE(service.resumeAutomatic());
+    const auto stops = device.pump.stops.size();
+    service.stopAll();
+    TEST_ASSERT_EQUAL_UINT32(stops + 1, device.pump.stops.size());
+    device.tick();
+    TEST_ASSERT_FALSE(service.firmwareMaintenanceReady());
+    device.runtime.automatic = true;
+    device.tick(3);
+    TEST_ASSERT_TRUE(service.firmwareMaintenanceReady());
+    TEST_ASSERT_TRUE(device.runtime.stored.snapshot->critical.autoPaused);
+    device.advance(59'000);
+    device.advance(1'000, 3);
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    service.endFirmwareMaintenance();
+    TEST_ASSERT_TRUE(service.automaticPaused());
+    TEST_ASSERT_TRUE(device.runtime.stored.snapshot->critical.autoPaused);
+    TEST_ASSERT_TRUE(service.resumeAutomatic());
+    device.tick(3);
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT32(90, *device.engine().remaining(1, 100));
 }
 
 void test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone() {
@@ -1203,6 +1334,9 @@ int main() {
     RUN_TEST(test_device_web_refuses_pump_requests_until_initialized_and_reports_failure);
     RUN_TEST(test_device_boot_pause_blocks_saved_automatic_rules_but_allows_web_manual_delivery);
     RUN_TEST(test_device_web_separates_ap_from_station_and_requires_same_origin_writes);
+    RUN_TEST(test_firmware_upload_headers_preserve_regular_body_limit_and_origin_rules);
+    RUN_TEST(test_firmware_stream_requires_valid_complete_image_before_selecting_slot);
+    RUN_TEST(test_firmware_maintenance_requires_durable_pause_and_preserves_priority_stop);
     RUN_TEST(test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone);
     RUN_TEST(test_second_scheduled_zone_runs_after_a_sixty_second_delivery);
     RUN_TEST(test_automation_api_reports_time_from_device_clock_and_previous_collection);

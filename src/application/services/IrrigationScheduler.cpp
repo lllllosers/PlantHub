@@ -36,6 +36,10 @@ void IrrigationScheduler::tick() {
     static const core::SystemConfig monitoringDefaults;
     auto now = clock_.now();
     irrigation_.refresh(now);
+    if (irrigation_.firmwareMaintenance()) {
+        irrigation_.drive(now);
+        return;
+    }
     const auto* snapshot = configuration_.current();
     if (snapshot && !configurationAvailable_) {
         configurationAvailable_ = true;

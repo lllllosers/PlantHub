@@ -67,7 +67,7 @@ bool validOrigin(const HttpInput& input, std::string_view host, std::string_view
            requestedOrigin->second == origin;
 }
 
-std::optional<HttpInput> parseHttp(std::string_view input, std::size_t maxHeaders) {
+std::optional<HttpInput> parseHttpHead(std::string_view input, std::size_t maxHeaders) {
     const auto headersEnd = input.find("\r\n\r\n");
     if (headersEnd > maxHeaders) {
         if (input.size() > maxHeaders) {
@@ -102,24 +102,35 @@ std::optional<HttpInput> parseHttp(std::string_view input, std::size_t maxHeader
             return failure(400, "invalid_content_length");
         }
     }
-    if (length > maxBody) {
+    return HttpInput{{std::string(method), std::string(target), {}}, std::move(*headers), {}, headersEnd + 4, length};
+}
+
+std::optional<HttpInput> completeJsonRequest(std::string_view input, HttpInput head) {
+    if (head.error) return head;
+    if (head.contentLength > maxBody) {
         return failure(413, "body_too_large");
     }
-    if (isWrite(method)) {
-        const auto type = headers->find("content-type");
-        if (type == headers->end() || trim(std::string_view(type->second).substr(0, type->second.find(';'))) !=
+    if (isWrite(head.request.method)) {
+        const auto type = head.headers.find("content-type");
+        if (type == head.headers.end() || trim(std::string_view(type->second).substr(0, type->second.find(';'))) !=
                                           "application/json") {
             return failure(415, "json_required");
         }
     }
-    const auto body = input.substr(headersEnd + 4);
-    if (body.size() < length) {
+    const auto body = input.substr(head.bodyOffset);
+    if (body.size() < head.contentLength) {
         return {};
     }
-    if (body.size() != length) {
+    if (body.size() != head.contentLength) {
         return failure(400, "invalid_content_length");
     }
-    return HttpInput{{std::string(method), std::string(target), std::string(body)}, std::move(*headers), {}};
+    head.request.body.assign(body);
+    return head;
+}
+
+std::optional<HttpInput> parseHttp(std::string_view input, std::size_t maxHeaders) {
+    auto head = parseHttpHead(input, maxHeaders);
+    return head ? completeJsonRequest(input, std::move(*head)) : std::nullopt;
 }
 
 }  // namespace planthub::web

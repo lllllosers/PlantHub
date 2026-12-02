@@ -170,7 +170,21 @@ bool IrrigationService::automaticPaused() const {
 }
 
 bool IrrigationService::idleForMaintenance() const {
-    return pump_.allPumpsVerifiedOff() && (!engine_ || (engine_->phase() == core::Phase::Idle && !engine_->groupActive()));
+    return !firmwareMaintenance_ && pump_.allPumpsVerifiedOff() &&
+           (!engine_ || (engine_->phase() == core::Phase::Idle && !engine_->groupActive()));
+}
+
+bool IrrigationService::beginFirmwareMaintenance() {
+    refresh(clock_.now());
+    if (!canConfigure() || resumePending_ || unlockPending_) return false;
+    firmwareMaintenance_ = true;
+    stopAll();
+    return true;
+}
+
+bool IrrigationService::firmwareMaintenanceReady() const {
+    return firmwareMaintenance_ && stableIdle() && confirmed_ && confirmed_->autoPaused &&
+           engine_->state().autoPaused;
 }
 
 core::Fault IrrigationService::fault() const {
@@ -186,6 +200,7 @@ core::Decision IrrigationService::requestGate(core::RequestId id) const {
         // 已有凭据交给 Core 核对。可靠保存的限制继续约束新请求。
         return {};
     }
+    if (firmwareMaintenance_) return {core::Rejection::Busy};
     if (saveFailed_) return {core::Rejection::SaveFailed};
     if (!pump_.outputAvailable()) {
         return {core::Rejection::OutputDisabled};
@@ -251,6 +266,10 @@ bool IrrigationService::unlockFault() {
 }
 
 bool IrrigationService::canConfigure() const {
+    return !firmwareMaintenance_ && stableIdle();
+}
+
+bool IrrigationService::stableIdle() const {
     return boot_ == BootStatus::Ready && engine_->phase() == core::Phase::Idle && !engine_->groupActive() &&
            engine_->stateReliable() && !saveFailed_ && !purging_ && eventsDrained_ && pump_.allPumpsVerifiedOff();
 }
@@ -394,7 +413,7 @@ void IrrigationService::drive(core::ClockSample now) {
             runtimeStatus_ = LoadStatus::Loaded;
         }
     }
-    if (boot_ == BootStatus::Ready && !resumePending_ && !unlockPending_ && !saveFailed_) {
+    if (boot_ == BootStatus::Ready && !firmwareMaintenance_ && !resumePending_ && !unlockPending_ && !saveFailed_) {
         expireReceipts(now);
         if (pump_.outputAvailable() && !purging_ && eventsDrained_ && pump_.allPumpsVerifiedOff()) {
             const auto& config = configuration_.current()->config;

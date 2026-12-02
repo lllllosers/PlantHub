@@ -85,8 +85,10 @@ void loop() {
     if (!device.lastTick || now < *device.lastTick || now - *device.lastTick >= 1'000) {
         device.lastTick = now;
         device.scheduler.tick();
-        if (const auto* loaded = device.scheduler.configuration().current()) {
-            device.history.maintain(loaded->config, deviceClock.now());
+        if (!device.scheduler.irrigation().firmwareMaintenance()) {
+            if (const auto* loaded = device.scheduler.configuration().current()) {
+                device.history.maintain(loaded->config, deviceClock.now());
+            }
         }
     }
     device.console.service();

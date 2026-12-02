@@ -115,6 +115,12 @@ $elf = Read-Host '输入与转储对应的归档 firmware.elf 路径'
 - **已有 Rev B 设备。** 经负责人授权，先确认备份可恢复，核对分区和实际启动槽。以 `SHA256SUMS.txt` 核对下载的 BIN。仅 USB 供电，断开 12 V 动力和 MOS 控制线。按[首次设备 Web 试用](#首次设备-web-试用)中的 `write-flash` 步骤换用已核验的发布 BIN，`app0` 为 `0x10000`，`app1` 为 `0x410000`。保留 NVS、LittleFS、引导程序和分区表。启动后核对 ELF 标识前缀 `a27107f772f8112b`、原配置、历史及全局自动暂停。
 - **空白 ESP32-S3-DevKitC-1-N16R8。** 本版归档提供应用 BIN。首次完整烧录需要引导程序、Rev B 分区表、引导初始化数据和应用镜像。经单独授权，在同一工作区使用 `v0.1.0` 标签的源码及[项目工具链](#工具链)，保持 USB 单独供电并断开 12 V 动力和 MOS 控制线。按[构建与验证](#构建与验证)设置 `$plantHubPio` 并构建 Rev B 固件。将 `$plantHubPort` 设为已核对的串口，核对分区和目标后，使用 `& $plantHubPio run --disable-auto-clean -e planthub_rev_b -t upload --upload-port $plantHubPort` 由 PlatformIO 完整写入。该本地构建需按新设备流程核验。随后按[首次存储初始化](#首次存储初始化与-h1-诊断)分别授权初始化 NVS 和 LittleFS，再配网、标定和联调。
 
+## 网页固件升级与 USB 救援
+
+已经运行支持 OTA 的 Rev B 固件时，在可信家庭网络打开「设置 → 固件升级」，选择 `.pio/build/planthub_rev_b/firmware.bin` 对应的应用镜像并确认。等待上传、校验及重启，再核对设备报告的版本、ELF 标识和运行槽。设备保持自动暂停，由用户检查后恢复。首版 `v0.1.0` 没有 OTA 路由，首次进入支持 OTA 的版本需要另行授权的 USB 更新。
+
+USB 救援须单独授权。先断开泵动力和控制线，确认目标主控及备份可恢复。正常设备按网页或串口确认运行槽，有条件时同时核对引导选择。无法启动时保全 APP 槽和 `otadata`，检查实际镜像及引导选择，`app0` 偏移 `0x10000`，`app1` 偏移 `0x410000`。仅覆盖 APP0 不会改变仍有效的 APP1 启动选择。确需重置选择时，先将已核验可用镜像写入并校验 APP0，再按授权擦除 `otadata` 的 `0xE000–0xFFFF`。当前分区无 factory 槽，空 `otadata` 由 Bootloader 选择 APP0。保留 NVS、LittleFS、Bootloader 和分区表。恢复启动后核对实际版本、运行槽、配置、历史及自动暂停。
+
 ## 首次设备 Web 试用
 
 1. 独立审查及负责人授权后，仅用 USB 供电，断开 12 V 动力并拔下 MOS 控制线。核对实际运行槽及分区布局。以下命令只适用于确认从原 Rev B `app0`（`0x10000`）启动的设备。其他槽先核对实际地址，只更新相应应用镜像。保留原分区、NVS、LittleFS 和已存 Wi-Fi。升级禁止全片擦除、`uploadfs` 及首次初始化命令。

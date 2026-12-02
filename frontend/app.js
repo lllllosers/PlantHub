@@ -65,6 +65,17 @@ const errors = {
   invalid_cooldown: '冷却时间须为正数', not_found: '该项目已被删除或当前不可用',
   output_disabled: '水泵控制暂不可用，请检查设备状态',
   invalid_credentials: '请检查 Wi-Fi 名称及密码',
+  firmware_busy: '设备正在处理固件，或正在确认本次启动',
+  firmware_irrigation_busy: '请等待灌溉执行并保存结算后再试',
+  firmware_unavailable: '当前固件槽或历史存储状态不允许升级',
+  firmware_too_large: '固件超过 4 MiB 应用槽容量',
+  firmware_binary_required: '请选择固件 BIN 文件',
+  invalid_firmware_image: '镜像校验失败，请核对 ESP32-S3 PlantHub Rev B 应用固件',
+  invalid_content_length: '请求大小无效或接收不完整',
+  firmware_timeout: '固件接收超时，请确认连接后重试',
+  firmware_pause_failed: '自动暂停未能可靠保存，升级已中止',
+  firmware_write_failed: '固件写入失败',
+  firmware_boot_slot_failed: '镜像已校验，启动槽切换失败',
 };
 const sources = { manual: '手动', scheduled: '定时', smart: '智能', group: '分组' };
 const stopReasons = { planned: '计划结束', manual: '人工停止', maximum_duration: '达到最长时限',
@@ -982,7 +993,91 @@ async function settingsPage(version) {
     await renderSimulation(page, device, saveForm, () => version === pageVersion);
   } else {
     renderDeviceNetwork(device);
+    await renderFirmwareCard(version);
   }
+}
+
+function uploadFirmware(file, report) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('POST', '/api/v1/firmware');
+    request.timeout = 185000;
+    request.responseType = 'json';
+    request.setRequestHeader('Content-Type', 'application/octet-stream');
+    request.upload.addEventListener('progress', event => report(event.loaded));
+    request.addEventListener('load', () => {
+      const result = request.response;
+      if (request.status === 202 && result?.build && result?.slot && result?.version) resolve(result);
+      else reject(new Error(result?.error?.code ?? 'connection_lost'));
+    });
+    for (const event of ['error', 'timeout', 'abort']) {
+      request.addEventListener(event, () => reject(new Error('connection_lost')));
+    }
+    request.send(file);
+  });
+}
+
+async function renderFirmwareCard(pageId) {
+  const current = await api('/firmware').catch(() => null);
+  if (pageId !== pageVersion || !current) return;
+  page.insertAdjacentHTML('beforeend', `<section class="card section"><h2>固件升级</h2>
+    <dl>${detail('当前软件版本', safe(current.version))}${detail('运行分区', safe(current.slot ?? '—'))}
+    ${detail('构建标识', safe(current.build?.slice(0, 12) ?? '—'))}</dl>
+    <form id="firmware-form"><label>选择应用固件<input type="file" name="image" accept=".bin" required></label>
+    <div class="actions"><button>确认升级</button></div>
+    <progress aria-label="固件上传进度" max="100" value="0" hidden></progress>
+    <p class="feedback" role="status" hidden></p></form></section>`);
+  const form = $('#firmware-form');
+  const button = $('button', form);
+  const progress = $('progress', form);
+  const message = $('.feedback', form);
+  if (current.state !== 'idle') {
+    button.disabled = true;
+    feedback(message, current.state === 'boot_failed' ? '启动确认失败，请通过 USB 检查设备。' :
+      '设备正在升级或确认启动，请稍后刷新设置页面。', 'warn');
+  }
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const file = form.elements.image.files[0];
+    if (!file || file.size === 0 || file.size > 4 * 1024 * 1024) {
+      feedback(message, '请选择不超过 4 MiB 的应用固件 BIN 文件。', 'error');
+      return;
+    }
+    if (!window.confirm(`确认升级到所选固件 ${file.name}？设备将暂停自动灌溉并在校验通过后重启。`)) return;
+    button.disabled = form.elements.image.disabled = true;
+    progress.hidden = false;
+    progress.value = 0;
+    feedback(message, '正在上传固件…');
+    try {
+      const expected = await uploadFirmware(file, bytes => {
+        progress.value = Math.floor(bytes * 100 / file.size);
+        feedback(message, bytes >= file.size ? '上传完成，正在等待设备完成写入和校验…' : '正在上传固件…');
+      });
+      feedback(message, '镜像已写入，等待设备重启并确认运行版本…');
+      const until = Date.now() + 70000;
+      while (Date.now() < until && pageId === pageVersion) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const running = await api('/firmware').catch(() => null);
+        if (running?.confirmed && running.build === expected.build &&
+            running.slot === expected.slot && running.version === expected.version) {
+          const details = form.closest('section').querySelectorAll('dd');
+          [running.version, running.slot, running.build.slice(0, 12)].forEach((value, i) => {
+            details[i].textContent = value;
+          });
+          feedback(message, `已确认 ${running.version} 上线。请检查设备后主动恢复自动灌溉。`);
+          queueStatus();
+          return;
+        }
+      }
+      feedback(message, '未能确认新版上线。请重新连接并核对当前版本与运行分区。', 'error');
+    } catch (error) {
+      feedback(message, error.message === 'connection_lost' ?
+        '连接中断，暂时无法确认升级结果。请重新连接并核对当前版本。' :
+        errors[error.message] ?? '升级失败，请核对设备状态。', 'error');
+    } finally {
+      button.disabled = form.elements.image.disabled = false;
+    }
+  });
 }
 
 function wireSettingsDefaults(form, original, defaults, version) {

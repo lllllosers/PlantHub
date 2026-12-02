@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FirmwareUpdate.h"
 #include "platform/esp32/devices/Esp32PumpController.h"
 #include "platform/esp32/network/Esp32Clock.h"
 #include "platform/esp32/network/Esp32Network.h"
@@ -29,6 +30,8 @@ private:
     };
 
     web::Interface currentInterface() const;
+    bool validOrigin(const web::HttpInput& input) const;
+    void acceptFirmware(const web::HttpInput& head);
     Read receive();
     void closeClient();
     void dispatch(const web::HttpInput& input);
@@ -47,6 +50,7 @@ private:
     Esp32Network& network_;
     const Esp32PumpController& pump_;
     const LittleFsHistory& history_;
+    FirmwareUpdate firmware_;
     web::RequestTickets requestTickets_;
     std::string input_;
     String responseHeader_;

@@ -28,6 +28,11 @@ public:
     }
     bool outputAvailable() const { return pump_.outputAvailable(); }
     bool idleForMaintenance() const;
+    bool beginFirmwareMaintenance();
+    void holdFirmwareBoot() { firmwareMaintenance_ = true; }
+    void endFirmwareMaintenance() { firmwareMaintenance_ = false; }
+    bool firmwareMaintenance() const { return firmwareMaintenance_; }
+    bool firmwareMaintenanceReady() const;
     void confirmReceiptUtc(core::ClockSample confirmed);
     bool automaticPaused() const;
     core::Fault fault() const;
@@ -66,6 +71,7 @@ private:
     void expireReceipts(core::ClockSample now);
     core::Decision requestGate(core::RequestId id) const;
     bool canConfigure() const;
+    bool stableIdle() const;
     bool retryDue(core::MonotonicMs now) const;
 
     const core::ChannelCapabilities& channels_;
@@ -86,6 +92,7 @@ private:
     bool resumePending_ = false;
     std::optional<core::Fault> unlockPending_;
     bool eventsDrained_ = false;
+    bool firmwareMaintenance_ = false;
     std::optional<core::StopRequest> stopSent_;
     std::optional<PendingSave> saving_;
     std::vector<RetainedReceipt> retained_;

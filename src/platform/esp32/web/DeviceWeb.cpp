@@ -27,6 +27,7 @@ constexpr const char* issueNames[]{"none", "connect_rejected", "address_timeout"
 constexpr const char* stationResults[]{"invalid", "unauthorized", "unavailable", "save_failed", "saved_offline", "applied"};
 constexpr std::string_view scanPath = "/api/v1/network/scan";
 constexpr std::string_view networkStatusPath = "/api/v1/network/status";
+constexpr std::string_view firmwarePath = "/api/v1/firmware";
 
 std::string_view requestHeader(const web::Headers& headers, std::string_view key) {
     const auto found = headers.find(key);
@@ -54,6 +55,7 @@ void clearSecret(std::string& text) {
 DeviceWeb::DeviceWeb(application::IrrigationScheduler& scheduler, const Esp32Clock& clock, Esp32Network& network,
                      const Esp32PumpController& pump, const LittleFsHistory& history)
     : WebServer(80), scheduler_(scheduler), clock_(clock), network_(network), pump_(pump), history_(history),
+      firmware_(scheduler.irrigation(), network, history),
       requestTickets_([] {
           core::RequestId id;
           esp_fill_random(&id, sizeof(id));
@@ -62,6 +64,7 @@ DeviceWeb::DeviceWeb(application::IrrigationScheduler& scheduler, const Esp32Clo
 
 void DeviceWeb::start() {
     input_.reserve(headerLimit + web::maxBody + 4);
+    firmware_.inspectBoot();
     begin();
 }
 
@@ -117,6 +120,7 @@ void DeviceWeb::closeClient() {
 }
 
 void DeviceWeb::service() try {
+    firmware_.service();
     const auto now = Esp32Clock::monotonicMs();
     if (setupAuthorization_ && network_.provisioningAuthorization(now) != setupAuthorization_) {
         setupAuthorization_.reset();
@@ -145,11 +149,22 @@ void DeviceWeb::service() try {
         if (received == Read::TooLarge) {
             reply(web::httpError(413, "request_too_large"));
         } else {
-            auto request = web::parseHttp(input_, headerLimit);
-            if (!request) return;
-            if (request->error) reply(std::move(*request->error));
-            else dispatch(*request);
-            clearSecret(request->request.body);
+            auto head = web::parseHttpHead(input_, headerLimit);
+            if (!head) return;
+            if (!head->error && head->request.method == "POST" && head->request.target == firmwarePath) {
+                acceptFirmware(*head);
+                if (_currentClient.fd() < 0) {
+                    sessionInterface_ = web::Interface::Denied;
+                    clearSecret(input_);
+                    return;
+                }
+            } else {
+                auto request = web::completeJsonRequest(input_, std::move(*head));
+                if (!request) return;
+                if (request->error) reply(std::move(*request->error));
+                else dispatch(*request);
+                clearSecret(request->request.body);
+            }
         }
         clearSecret(input_);
         if (!responseHeader_.length()) {
@@ -216,11 +231,31 @@ bool DeviceWeb::asset(std::string_view path, bool provisioning, const web::Heade
     return false;
 }
 
-void DeviceWeb::dispatch(const web::HttpInput& input) {
-    const auto& request = input.request;
+bool DeviceWeb::validOrigin(const web::HttpInput& input) const {
     const auto local = _currentClient.localIP().toString();
     const std::string host(local.c_str(), local.length());
-    if (!web::validOrigin(input, host, "http://" + host, true)) {
+    return web::validOrigin(input, host, "http://" + host, true);
+}
+
+void DeviceWeb::acceptFirmware(const web::HttpInput& head) {
+    if (!validOrigin(head)) {
+        reply(web::httpError(403, "invalid_origin"));
+    } else if (sessionInterface_ != web::Interface::Station) {
+        reply(web::httpError(403, "provisioning_only"));
+    } else if (pending_) {
+        reply(web::httpError(409, "action_unavailable"));
+    } else if (requestHeader(head.headers, "content-type") != "application/octet-stream" ||
+               head.headers.count("content-encoding") || head.headers.count("expect")) {
+        reply(web::httpError(415, "firmware_binary_required"));
+    } else if (auto error = firmware_.start(_currentClient, head.contentLength,
+                                             std::string_view(input_).substr(head.bodyOffset))) {
+        reply(std::move(*error));
+    }
+}
+
+void DeviceWeb::dispatch(const web::HttpInput& input) {
+    const auto& request = input.request;
+    if (!validOrigin(input)) {
         reply(web::httpError(403, "invalid_origin"));
         return;
     }
@@ -245,6 +280,10 @@ void DeviceWeb::dispatch(const web::HttpInput& input) {
     }
     if (request.target == networkStatusPath && request.method == "GET") {
         reply(networkStatus());
+        return;
+    }
+    if (request.target == firmwarePath && request.method == "GET") {
+        reply(firmware_.status());
         return;
     }
     if (request.target.compare(0, 8, "/api/v1/") == 0) {
