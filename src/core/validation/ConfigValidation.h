@@ -39,6 +39,7 @@ enum class ConfigError {
     InvalidMoistureThreshold,
     InvalidConsecutiveCount,
     InvalidCooldown,
+    InvalidScheduleRepeat,
 };
 
 enum class ConfigEntity { System, Plant, SoilSensor, Pump, Zone, Group };

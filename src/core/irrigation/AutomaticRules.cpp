@@ -1,5 +1,6 @@
 
 #include "core/irrigation/Irrigation.h"
+#include "core/irrigation/Schedule.h"
 
 #include <cmath>
 #include <iterator>
@@ -8,8 +9,6 @@
 namespace planthub::core {
 namespace {
 
-constexpr int minutesPerDay = 1'440;
-constexpr int secondsPerDay = 86'400;
 constexpr MonotonicMs scheduledWaitMs = 5 * 60'000;
 
 }  // namespace
@@ -176,7 +175,7 @@ void Irrigation::observeSchedule(const SystemConfig& config, bool continuous, bo
         }
         const auto entry = std::find_if(zone.rule.schedule.begin(), zone.rule.schedule.end(),
                                         [minute](const auto& item) { return item.minuteOfDay == minute; });
-        if (entry != zone.rule.schedule.end()) {
+        if (entry != zone.rule.schedule.end() && nextScheduleDay(*entry, local_->day) == local_->day) {
             consumed = true;
             if (canQueue && entry->targetVolumeMl &&
                 checkZoneReadiness(config, channels_, zone.id, IrrigationSource::Scheduled) == ZoneReadiness::Ready) {
@@ -249,6 +248,7 @@ AutomaticView Irrigation::automaticView(const SystemConfig& config, const Irriga
             if (slot.minuteOfDay <= local->minute ||
                 (state_.date->consumedThroughMinute && slot.minuteOfDay <= *state_.date->consumedThroughMinute) ||
                 !window.allows(slot.minuteOfDay) || !slot.targetVolumeMl ||
+                nextScheduleDay(slot, local->day) != local->day ||
                 (remainingQuota && *slot.targetVolumeMl > *remainingQuota)) continue;
             if (!result.nextMinuteOfDay || slot.minuteOfDay < *result.nextMinuteOfDay) result.nextMinuteOfDay = slot.minuteOfDay;
         }

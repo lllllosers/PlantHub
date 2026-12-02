@@ -73,8 +73,11 @@ struct ApiContext {
     std::function<std::optional<HistoryPage>(std::optional<core::ExecutionId>, std::size_t, bool)> history;
     RequestTickets* requestTickets = nullptr;
     HardwareView hardware{};
+    std::function<Response(application::MonitoringQuery, core::UtcSeconds, core::DurationMs)> monitoringHistory{};
 };
 
 Response handleApi(const Request& request, const ApiContext& context);
+Response renderMonitoringHistory(core::UtcSeconds start, core::UtcSeconds end, bool limited,
+                                 const std::vector<application::MonitoringPoint>& points);
 
 }  // namespace planthub::web

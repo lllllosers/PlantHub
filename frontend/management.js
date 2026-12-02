@@ -1,5 +1,6 @@
 import { api } from './api.js';
-import { automaticStateText, minuteToText, remainingTime, soilMoisture } from './presentation.js';
+import { automaticStateText, minuteToText, nextPlanText, remainingTime, repeatNames, scheduleText,
+  soilMoisture, weekdayNames } from './presentation.js';
 
 const $ = (query, root = document) => root.querySelector(query);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, ch =>
@@ -430,7 +431,7 @@ function zoneEditor(actions, data, zone) {
     input('dailyLimitMl', '每日上限 (mL)', rule.dailyLimitMl, 'type="number" min="1"') + '</div>' +
     choice('autoMode', '自动灌溉模式', Object.entries(autoModes).map(([key, title]) =>
       option(key, title, rule.autoMode ?? 'off')).join('')) +
-    '<section id="schedule-fields"><h3>每日定时</h3><div id="schedule-rows"></div>' +
+    '<section id="schedule-fields"><h3>定时计划</h3><div id="schedule-rows"></div>' +
     '<button type="button" class="secondary" id="add-schedule">添加时刻</button></section>' +
     '<section id="smart-fields"><h3>智能触发</h3><div class="grid">' +
     input('lowMoisturePercent', '低湿度阈值 (%)', rule.lowMoisturePercent, 'type="number" min="0" max="100" step="any"') +
@@ -447,9 +448,17 @@ function zoneEditor(actions, data, zone) {
         dailyLimitMl: value(values.get('dailyLimitMl')), lowMoisturePercent: value(values.get('lowMoisturePercent')),
         consecutiveLowReadings: Number(values.get('consecutiveLowReadings')), smartDoseMl: value(values.get('smartDoseMl')),
         cooldownMs: values.get('cooldown') ? Math.round(Number(values.get('cooldown')) * 1000) : null,
-        schedule: [...form.querySelectorAll('.schedule-row')].filter(row => !row.closest('[hidden]') ||
-          $('.schedule-time', row).value).map(row => ({ minuteOfDay: timeToMinute($('.schedule-time', row).value),
-            targetVolumeMl: value($('.schedule-dose', row).value) })) },
+        schedule: values.get('autoMode') !== 'scheduled' ? (rule.schedule ?? []) :
+          [...form.querySelectorAll('.schedule-row')].map(row => {
+            const repeat = $('.schedule-repeat', row).value;
+            const entry = { minuteOfDay: timeToMinute($('.schedule-time', row).value),
+              targetVolumeMl: value($('.schedule-dose', row).value), repeat };
+            if (repeat === 'once' || repeat === 'interval') entry.startDate = $('.schedule-date', row).value;
+            if (repeat === 'weekly') entry.weekdays = [...row.querySelectorAll('.weekday input:checked')]
+              .reduce((mask, day) => mask | Number(day.value), 0);
+            if (repeat === 'interval') entry.intervalDays = Number($('.schedule-interval', row).value);
+            return entry;
+          }) },
     }));
   const restore = $('[data-restore]', form);
   if (restore) restore.onclick = async () => {
@@ -474,13 +483,39 @@ function zoneEditor(actions, data, zone) {
   const add = (item = {}) => {
     const row = document.createElement('div');
     row.className = 'schedule-row';
-    row.innerHTML = `<label>灌溉时刻<input class="schedule-time" type="time" value="${item.minuteOfDay == null ? '' : minuteToText(item.minuteOfDay)}"></label>
+    row.innerHTML = `<label class="repeat-label">重复方式<select class="schedule-repeat">
+        ${Object.entries(repeatNames).map(([key, title]) => option(key, title, item.repeat ?? 'daily')).join('')}</select></label>
+      <button type="button" class="secondary">移除</button>
+      <label>灌溉时刻<input class="schedule-time" type="time" value="${item.minuteOfDay == null ? '' : minuteToText(item.minuteOfDay)}"></label>
       <label>水量&nbsp;(mL)<input class="schedule-dose" type="number" min="1" value="${escape(item.targetVolumeMl)}"></label>
-      <button type="button" class="secondary">移除</button>`;
+      <label class="date-label"><span>开始日期</span><input class="schedule-date" type="date" min="0001-01-01" max="9999-12-31" value="${escape(item.startDate)}"></label>
+      <label><span>间隔天数</span><input class="schedule-interval" type="number" min="1" max="65535" value="${escape(item.intervalDays || '')}"></label>
+      <fieldset class="weekday"><legend>选择星期</legend>${weekdayNames.map((day, i) =>
+        `<label class="check"><input type="checkbox" value="${1 << i}" ${item.weekdays & (1 << i) ? 'checked' : ''}>周${day}</label>`).join('')}</fieldset>`;
     $('button', row).onclick = () => { row.remove(); form.dispatchEvent(new Event('input')); };
+    row.addEventListener('change', () => adjustScheduleRow(row));
     $('#schedule-rows').append(row);
+    adjustScheduleRow(row);
+  };
+  const adjustScheduleRow = row => {
     const required = form.elements.autoMode.value === 'scheduled';
-    row.querySelectorAll('input').forEach(el => { el.required = required; });
+    const repeat = $('.schedule-repeat', row).value;
+    const date = $('.schedule-date', row);
+    const interval = $('.schedule-interval', row);
+    const days = $('.weekday', row);
+    date.closest('label').hidden = repeat !== 'once' && repeat !== 'interval';
+    $('.date-label span', row).textContent = repeat === 'once' ? '执行日期' : '起始日期';
+    interval.closest('label').hidden = repeat !== 'interval';
+    days.hidden = repeat !== 'weekly';
+    date.disabled = !required || date.closest('label').hidden;
+    interval.disabled = !required || interval.closest('label').hidden;
+    date.required = !date.disabled;
+    interval.required = !interval.disabled;
+    $('input', days).setCustomValidity(required && !days.hidden && !$('.weekday input:checked', row) ? '至少选择一个星期。' : '');
+    for (const input of row.querySelectorAll('.schedule-time, .schedule-dose')) {
+      input.disabled = !required;
+      input.required = required;
+    }
   };
   (rule.schedule ?? []).forEach(add);
   $('#add-schedule').onclick = () => { add(); form.dispatchEvent(new Event('input')); };
@@ -488,7 +523,7 @@ function zoneEditor(actions, data, zone) {
     const mode = form.elements.autoMode.value;
     $('#schedule-fields').hidden = mode !== 'scheduled';
     $('#smart-fields').hidden = mode !== 'smart';
-    $('#schedule-rows').querySelectorAll('input').forEach(el => { el.required = mode === 'scheduled'; });
+    form.querySelectorAll('.schedule-row').forEach(adjustScheduleRow);
   };
   form.elements.autoMode.onchange = adjust;
   adjust();
@@ -601,12 +636,11 @@ function automaticInformation(zone, sample, runtime, irrigation) {
     · ${configured.windowEnabled ? `允许 ${minuteToText(configured.startMinute)} 至 ${minuteToText(configured.endMinute)}` : '全天允许'}</p>` : '';
   const state = `<p class="description"><strong>${automaticStateText(runtime, irrigation)}</strong></p>`;
   if (zone.autoMode === 'scheduled') {
-    const slots = (rule.schedule ?? []).map(entry => `<li>${minuteToText(entry.minuteOfDay)} <span>${quantity(entry.targetVolumeMl, ' mL')}</span></li>`).join('');
-    const next = runtime?.nextMinuteOfDay;
-    return `<p class="description">${slots ? '每日计划' : '尚未设置定时时刻'}</p>${slots ? `<ul class="schedule-list">${slots}</ul>` : ''}
-      ${timeZone}${state}${next == null ? (runtime?.state === 'schedule' ? '<p class="description">今日暂无下一可用计划</p>' : '') :
-        `<p class="description">今日下一计划 <strong>${minuteToText(next)}</strong>${runtime.nextScheduleSeconds == null ? '' :
-          ' · 约 ' + remainingTime(runtime.nextScheduleSeconds) + ' 后'}<br>实际执行仍取决于设备保护条件。</p>`}`;
+    const slots = (rule.schedule ?? []).map(entry => `<li>${escape(scheduleText(entry))}</li>`).join('');
+    const next = nextPlanText(runtime);
+    return `${slots ? `<ul class="schedule-list">${slots}</ul>` : '<p class="description">尚未设置定时时刻</p>'}
+      ${timeZone}${state}${next ? `<p class="description">下一计划 <strong>${next}</strong><br>实际执行取决于届时的设备状态、额度和保护条件。</p>` :
+        (runtime?.state === 'schedule' ? '<p class="description">暂无未来计划</p>' : '')}`;
   }
   const moisture = runtime && sample?.status === 'valid' ? soilMoisture(sample.relativeMoisturePercent) : '—';
   return `<p class="description rule-facts"><span>当前有效湿度 ${moisture}</span><span>低湿阈值 ${quantity(rule.lowMoisturePercent, '%')}</span>

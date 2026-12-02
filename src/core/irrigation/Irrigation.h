@@ -7,7 +7,6 @@
 
 namespace planthub::core {
 
-using LocalDay = std::int64_t;
 using RequestId = std::uint64_t;
 using SaveId = std::uint64_t;
 

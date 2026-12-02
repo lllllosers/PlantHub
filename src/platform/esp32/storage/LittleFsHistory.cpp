@@ -295,6 +295,16 @@ bool LittleFsHistory::stream(HistoryKind kind, std::string_view filename, const 
     return ::close(fd) == 0 && ok;
 }
 
+std::optional<std::size_t> LittleFsHistory::readMonitoring(std::string_view filename, std::size_t offset,
+                                                         char* buffer, std::size_t length) const {
+    if (!mounted_ || !historyFileDay(filename)) return {};
+    const auto fd = ::open(pathTo(HistoryKind::Monitoring, filename).c_str(), O_RDONLY);
+    if (fd < 0) return errno == ENOENT ? std::optional<std::size_t>(0) : std::nullopt;
+    const auto bytes = ::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0 ? -1 : ::read(fd, buffer, length);
+    if (::close(fd) != 0 || bytes < 0) return {};
+    return static_cast<std::size_t>(bytes);
+}
+
 HistoryStatus LittleFsHistory::maintain(const core::SystemConfig& config, core::ClockSample now) {
     const auto today = clock_.observe(now);
     if (!mounted_) {

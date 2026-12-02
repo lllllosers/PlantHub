@@ -93,5 +93,6 @@ void loop() {
     }
     device.console.service();
     device.web.service();
+    device.web.serviceMonitoringHistory();
     delay(20);
 }

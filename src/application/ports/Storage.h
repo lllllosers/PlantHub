@@ -64,6 +64,24 @@ struct MonitoringSnapshot {
     std::optional<core::SensorReading> air;
 };
 
+enum class HistoryMetric { Soil, Temperature, Humidity, Vpd };
+
+struct MonitoringQuery {
+    unsigned hours;
+    HistoryMetric metric;
+    core::EntityId sensorId;
+
+    bool operator==(const MonitoringQuery& other) const {
+        return hours == other.hours && metric == other.metric && sensorId == other.sensorId;
+    }
+};
+
+struct MonitoringPoint {
+    core::UtcSeconds utc;
+    std::optional<float> value;
+    bool gap;
+};
+
 class HistorySink {
 public:
     virtual ~HistorySink() = default;

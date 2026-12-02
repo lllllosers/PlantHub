@@ -5,11 +5,10 @@
 #include <cmath>
 
 #include "core/calibration/Calculations.h"
+#include "core/irrigation/Schedule.h"
 
 namespace planthub::core {
 namespace {
-
-constexpr int minutesPerDay = 24 * 60;
 
 template <typename Entity>
 ConfigError validateIdentity(const std::vector<Entity>& entities, const Entity& entity) {
@@ -72,6 +71,7 @@ ConfigError validateRule(const IrrigationRule& rule) {
         if (dose.targetVolumeMl == 0) {
             return ConfigError::InvalidDoseOrLimit;
         }
+        if (!validScheduleRepeat(dose)) return ConfigError::InvalidScheduleRepeat;
         seenMinutes.set(dose.minuteOfDay);
     }
     return ConfigError::None;

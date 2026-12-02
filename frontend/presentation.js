@@ -6,6 +6,31 @@ export function minuteToText(minute) {
   return String(Math.floor(minute / 60)).padStart(2, '0') + ':' + String(minute % 60).padStart(2, '0');
 }
 
+export const weekdayNames = ['一', '二', '三', '四', '五', '六', '日'];
+export const repeatNames = { daily: '每天', once: '仅执行一次', weekly: '每周', interval: '每隔 N 天' };
+
+export function scheduleText(entry) {
+  let repeat = '每天';
+  if (entry.repeat === 'weekly') repeat = '每周' + weekdayNames.filter((_, i) => entry.weekdays & (1 << i)).join('、');
+  if (entry.repeat === 'interval') repeat = `每隔${entry.intervalDays}天`;
+  if (entry.repeat === 'once') {
+    const [, month, day] = (entry.startDate ?? '').split('-');
+    repeat = `仅${Number(month)}月${Number(day)}日`;
+  }
+  return `${repeat}${minuteToText(entry.minuteOfDay)} · ${entry.targetVolumeMl ?? '—'} mL`;
+}
+
+export function localStamp(utc, offsetMinutes, includeSeconds = false) {
+  return new Date((utc + offsetMinutes * 60) * 1000).toISOString()
+    .slice(0, includeSeconds ? 19 : 16).replace('T', ' ');
+}
+
+export function nextPlanText(runtime, showVolume = true) {
+  const plan = runtime?.nextPlan;
+  return plan ? localStamp(plan.utcSeconds, runtime.utcOffsetMinutes) + (showVolume ? ` · ${plan.targetVolumeMl} mL` : '') +
+    (plan.withinWindow ? '' : ' · 超出允许时段') : '';
+}
+
 export function remainingTime(seconds) {
   const rounded = Math.ceil(seconds);
   const hours = Math.floor(rounded / 3600);

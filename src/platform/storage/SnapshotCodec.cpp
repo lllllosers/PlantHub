@@ -1,4 +1,5 @@
 #include "platform/storage/SnapshotCodec.h"
+#include "core/irrigation/Schedule.h"
 
 #include <cstring>
 #include <limits>
@@ -13,6 +14,7 @@ using application::LoadStatus;
 constexpr std::uint32_t configMagic = 0x46434850;   // PHCF
 constexpr std::uint32_t runtimeMagic = 0x54524850;  // PHRT
 constexpr std::uint16_t formatVersion = 1;
+constexpr std::uint16_t repeatConfigVersion = 2;
 constexpr std::size_t headerBytes = 12;
 constexpr std::size_t checksumBytes = 4;
 constexpr std::size_t overhead = headerBytes + checksumBytes;
@@ -201,12 +203,20 @@ constexpr auto dose = [](auto& io, auto& v) {
     return io.number(v.zoneId) && io.number(v.volumeMl);
 };
 
-constexpr auto zone = [](auto& io, auto& v) {
+constexpr auto zone = [](auto& io, auto& v, bool hasRepeat) {
     auto& rule = v.rule;
     return io.number(v.id) && io.name(v.name) && io.number(v.pumpId) && io.optional(v.representativeSensorId) &&
            io.choice(rule.mode, AutoMode::Smart) && io.optional(rule.singleLimitMl) && io.optional(rule.dailyLimitMl) &&
-           io.list(rule.schedule, 1440, 3, [](auto& archive, auto& scheduled) {
-               return archive.number(scheduled.minuteOfDay) && archive.optional(scheduled.targetVolumeMl);
+           io.list(rule.schedule, 1440, 3, [hasRepeat](auto& archive, auto& scheduled) {
+               if (!archive.number(scheduled.minuteOfDay) || !archive.optional(scheduled.targetVolumeMl)) return false;
+               if (!hasRepeat) return validScheduleRepeat(scheduled);
+               if (!archive.choice(scheduled.repeat, ScheduleRepeat::Interval)) return false;
+               if (scheduled.repeat == ScheduleRepeat::Once || scheduled.repeat == ScheduleRepeat::Interval) {
+                   if (!archive.number(scheduled.startDay)) return false;
+               }
+               if (scheduled.repeat == ScheduleRepeat::Weekly && !archive.number(scheduled.weekdays)) return false;
+               if (scheduled.repeat == ScheduleRepeat::Interval && !archive.number(scheduled.intervalDays)) return false;
+               return validScheduleRepeat(scheduled);
            }) && io.optional(rule.lowMoisturePercent) && io.number(rule.consecutiveLowReadings) &&
            io.optional(rule.smartDoseMl) && io.optional(rule.cooldownMs);
 };
@@ -215,7 +225,7 @@ constexpr auto group = [](auto& io, auto& v) {
     return io.number(v.id) && io.name(v.name) && io.list(v.zoneIds, maxConfigBytes, 4, scalar);
 };
 
-constexpr auto configFields = [](auto& io, auto& snapshot) {
+constexpr auto configFields = [](auto& io, auto& snapshot, std::uint16_t version) {
     auto& v = snapshot.config;
     auto& w = snapshot.allocated;
     return io.number(v.schemaVersion) && io.number(v.sampleIntervalMs) && io.number(v.dashboardRefreshMs) &&
@@ -226,7 +236,10 @@ constexpr auto configFields = [](auto& io, auto& snapshot) {
            io.number(w.plants) && io.number(w.soilSensors) && io.number(w.pumps) &&
            io.number(w.zones) && io.number(w.groups) &&
            io.list(v.plants, maxConfigBytes, 8, plant) && io.list(v.soilSensors, maxConfigBytes, 7, soilSensor) &&
-           io.list(v.pumps, maxConfigBytes, 9, pump) && io.list(v.zones, maxConfigBytes, 22, zone) &&
+           io.list(v.pumps, maxConfigBytes, 9, pump) &&
+           io.list(v.zones, maxConfigBytes, 22, [version](auto& archive, auto& item) {
+               return zone(archive, item, version == repeatConfigVersion);
+           }) &&
            io.list(v.groups, maxConfigBytes, 7, group);
 };
 
@@ -260,7 +273,7 @@ constexpr auto retention = [](auto& io, auto& v) {
     return io.number(v.requestId) && io.optional(v.reliableEndUtc);
 };
 
-constexpr auto runtimeFields = [](auto& io, auto& snapshot) {
+constexpr auto runtimeFields = [](auto& io, auto& snapshot, std::uint16_t) {
     auto& v = snapshot.critical;
     return io.flag(snapshot.initializing) && io.optional(v.date, quotaDate) &&
            io.list(v.usage, CriticalState::maxTrackedZones, 10, usage) && io.optional(v.pending, plan) &&
@@ -284,14 +297,15 @@ std::uint32_t checksum(const SnapshotBytes& bytes, std::size_t length) {
 }
 
 template <typename Snapshot, typename Fields>
-std::optional<SnapshotBytes> encode(const Snapshot& snapshot, std::uint32_t magic, std::size_t limit, Fields fields) {
+std::optional<SnapshotBytes> encode(const Snapshot& snapshot, std::uint32_t magic, std::size_t limit, Fields fields,
+                                    std::uint16_t version = formatVersion) {
     SnapshotBytes bytes;
     bytes.reserve(limit);
     Archive<false> io(bytes, limit - checksumBytes);
     const std::uint16_t reserved = 0;
     const std::uint32_t placeholder = 0;
-    if (!io.number(magic) || !io.number(formatVersion) || !io.number(reserved) ||
-        !io.number(placeholder) || !fields(io, snapshot)) {
+    if (!io.number(magic) || !io.number(version) || !io.number(reserved) ||
+        !io.number(placeholder) || !fields(io, snapshot, version)) {
         return {};
     }
     const auto length = static_cast<std::uint32_t>(bytes.size() - headerBytes);
@@ -325,11 +339,11 @@ application::LoadResult<Snapshot> decode(const SnapshotBytes& bytes, std::uint32
         magic != expectedMagic || length != io.remaining()) {
         return {LoadStatus::Corrupt, {}};
     }
-    if (version != formatVersion) {
+    if (version != formatVersion && !(expectedMagic == configMagic && version == repeatConfigVersion)) {
         return {LoadStatus::Incompatible, {}};
     }
     Snapshot snapshot;
-    if (reserved || !fields(io, snapshot) || io.remaining() != 0) {
+    if (reserved || !fields(io, snapshot, version) || io.remaining() != 0) {
         return {LoadStatus::Corrupt, {}};
     }
     return {LoadStatus::Loaded, std::move(snapshot)};
@@ -338,7 +352,13 @@ application::LoadResult<Snapshot> decode(const SnapshotBytes& bytes, std::uint32
 }  // namespace
 
 std::optional<SnapshotBytes> encodeConfig(const application::ConfigSnapshot& snapshot) {
-    return encode(snapshot, configMagic, maxConfigBytes, configFields);
+    // 全部为每日规则时继续写旧格式，允许在保留其余配置的前提下退回旧版。
+    const bool hasRepeat = std::any_of(snapshot.config.zones.begin(), snapshot.config.zones.end(), [](const auto& zone) {
+        return std::any_of(zone.rule.schedule.begin(), zone.rule.schedule.end(), [](const auto& dose) {
+            return dose.repeat != ScheduleRepeat::Daily;
+        });
+    });
+    return encode(snapshot, configMagic, maxConfigBytes, configFields, hasRepeat ? repeatConfigVersion : formatVersion);
 }
 
 std::optional<SnapshotBytes> encodeRuntime(const application::RuntimeSnapshot& snapshot) {

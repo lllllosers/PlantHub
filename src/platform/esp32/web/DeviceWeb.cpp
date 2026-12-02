@@ -296,7 +296,8 @@ void DeviceWeb::dispatch(const web::HttpInput& input) {
              {address.c_str(), address.length()}, issueNames[static_cast<unsigned>(state.issue)], {}, {},
              history_.mountError() == ESP_OK},
             [this](auto before, auto limit, bool latest) { return readHistory(before, limit, latest); }, &requestTickets_,
-            {ads1115VoltsPerCount, ads1115MinRaw, ads1115MaxRaw, &board::soilAdcChannels, &board::pumpGpios}}));
+            {ads1115VoltsPerCount, ads1115MinRaw, ads1115MaxRaw, &board::soilAdcChannels, &board::pumpGpios},
+            [this](auto query, auto end, auto interval) { return readMonitoring(query, end, interval); }}));
         return;
     }
     if (request.method != "GET" || !asset(request.target, false, input.headers)) {
@@ -470,6 +471,48 @@ std::optional<web::HistoryPage> DeviceWeb::readHistory(std::optional<core::Execu
         page.rows.push_back(std::move(row.second));
     }
     return page;
+}
+
+web::Response DeviceWeb::readMonitoring(application::MonitoringQuery query, core::UtcSeconds end, core::DurationMs interval) {
+    if (history_.mountError() != ESP_OK || scheduler_.irrigation().firmwareMaintenance()) {
+        return web::httpError(503, "history_read_failed");
+    }
+    constexpr auto pending = R"({"state":"reading"})";
+    const auto now = Esp32Clock::monotonicMs();
+    if (monitoringJob_ && (monitoringJob_->query == query)) {
+        monitoringJob_->lastPoll = now;
+        if (monitoringJob_->failed) {
+            monitoringJob_.reset();
+            return web::httpError(503, "history_read_failed");
+        }
+        if (monitoringJob_->data->complete()) {
+            const auto& data = *monitoringJob_->data;
+            auto response = web::renderMonitoringHistory(data.start(), data.end(), data.limited(), data.points());
+            monitoringJob_.reset();
+            return response;
+        }
+    } else if (!monitoringJob_) {
+        monitoringJob_ = MonitoringJob{query, now, std::make_unique<MonitoringHistory>(query, end, interval)};
+    }
+    return {202, pending};
+}
+
+void DeviceWeb::serviceMonitoringHistory() {
+    if (!monitoringJob_) return;
+    if (Esp32Clock::monotonicMs() - monitoringJob_->lastPoll >= 3'000 ||
+        scheduler_.irrigation().firmwareMaintenance()) {
+        monitoringJob_.reset();
+        return;
+    }
+    if (!monitoringJob_->failed && !monitoringJob_->data->complete()) {
+        try {
+            monitoringJob_->failed = !monitoringJob_->data->step([this](auto name, auto offset, auto buffer, auto size) {
+                return history_.readMonitoring(name, offset, buffer, size);
+            });
+        } catch (const std::bad_alloc&) {
+            monitoringJob_->failed = true;
+        }
+    }
 }
 
 }  // namespace planthub::platform

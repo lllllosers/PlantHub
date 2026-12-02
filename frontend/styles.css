@@ -148,13 +148,26 @@ dialog::backdrop { background: #172b2266; }
 .capture, #add-schedule { margin-top: 8px; }
 .check { display: flex; align-items: center; gap: 8px; }
 .check input { width: 17px; min-height: 17px; accent-color: var(--green); }
-.schedule-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: start; gap: 8px; margin-bottom: 8px; }
-.schedule-row button { align-self: end; min-height: 42px; }
+.schedule-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.schedule-row button { align-self: end; justify-self: end; min-height: 42px; }
+.schedule-row .weekday { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+.schedule-row select { min-width: 0; }
+.history-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+.history-controls label { flex: 1 1 145px; min-width: 0; }
+.history-controls select { min-width: 0; text-overflow: ellipsis; }
+.history-note:empty { display: none; }
+.history-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 0; list-style: none; font-size: .85rem; }
+.history-legend li::before { content: ''; display: inline-block; width: 14px; height: 3px; margin-right: 6px; background: #247341; vertical-align: middle; }
+.history-legend li[data-series="1"]::before { background: #356ca0; }
+.history-plot { min-width: 0; }
+.history-plot canvas { display: block; width: 100%; height: clamp(195px, 34vw, 290px); }
+.history-point { min-height: 2.5em; overflow-wrap: anywhere; }
+#networks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#networks button { display: grid; gap: 4px; justify-items: start; text-align: left; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .rule-facts, .schedule-list { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .schedule-list { list-style: none; margin: 5px 0; padding: 0; font-size: .86rem; }
 .schedule-list li, .rule-facts span { white-space: nowrap; }
 .schedule-list li { background: var(--tint); border-radius: 7px; padding: 3px 8px; }
-.schedule-list span { margin-left: .35em; }
 .member { flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .member span { flex: 1 1 105px; }
 .chooser { align-items: end; }
@@ -172,6 +185,7 @@ dialog::backdrop { background: #172b2266; }
 .settings-grid > .actions, .settings-grid > .feedback { grid-column: 1 / -1; }
 @media (max-width: 640px) {
   .heading { flex-wrap: wrap; align-items: flex-start; gap: 7px; }
+  #networks { grid-template-columns: minmax(0, 1fr); }
   .topbar { padding-top: 6px; }
   .subnav a { flex: 1 1 42%; }
   .editor-header .danger { min-height: 34px; }

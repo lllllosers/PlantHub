@@ -1,5 +1,6 @@
 import { api } from './api.js';
-import { automaticStateText, minuteToText, remainingTime, soilMoisture } from './presentation.js';
+import { automaticStateText, minuteToText, nextPlanText, scheduleText, soilMoisture } from './presentation.js';
+import { mountMonitoringHistory } from './history.js';
 let renderManagement, refreshPlantReadings, refreshIrrigationCards, closeEditors, timeToMinute;
 let confirmDefaults, restoreButton;
 
@@ -55,6 +56,7 @@ const errors = {
   invalid_limits: '水泵运行时限有误，请检查水泵设置',
   invalid_flow: '水泵流量有误，请检查标定数据',
   invalid_schedule_minute: '请填写有效的定时时刻',
+  invalid_schedule_repeat: '请填写有效的重复日期、星期或间隔天数',
   duplicate_schedule_minute: '同一分区的定时时刻不能重复',
   invalid_dose_or_limit: '已填写的剂量和额度须为正数',
   too_few_group_members: '分组至少需要两个不同的分区', duplicate_group_member: '请移除重复的分区',
@@ -67,15 +69,15 @@ const errors = {
   invalid_credentials: '请检查 Wi-Fi 名称及密码',
   firmware_busy: '设备正在处理固件，或正在确认本次启动',
   firmware_irrigation_busy: '请等待灌溉执行并保存结算后再试',
-  firmware_unavailable: '当前固件槽或历史存储状态不允许升级',
+  firmware_unavailable: '设备暂时无法升级，请检查系统设置中的设备状态',
   firmware_too_large: '固件超过 4 MiB 应用槽容量',
   firmware_binary_required: '请选择固件 BIN 文件',
-  invalid_firmware_image: '镜像校验失败，请核对 ESP32-S3 PlantHub Rev B 应用固件',
+  invalid_firmware_image: '所选文件无法通过校验，请选择适用于 PlantHub Rev B 的固件',
   invalid_content_length: '请求大小无效或接收不完整',
   firmware_timeout: '固件接收超时，请确认连接后重试',
   firmware_pause_failed: '自动暂停未能可靠保存，升级已中止',
   firmware_write_failed: '固件写入失败',
-  firmware_boot_slot_failed: '镜像已校验，启动槽切换失败',
+  firmware_boot_slot_failed: '固件已写入，但设备无法切换到新版本',
 };
 const sources = { manual: '手动', scheduled: '定时', smart: '智能', group: '分组' };
 const stopReasons = { planned: '计划结束', manual: '人工停止', maximum_duration: '达到最长时限',
@@ -218,6 +220,7 @@ function explain(error) {
 
 function autoText() {
   if (!irrigation || !status) return '—';
+  if (irrigation.fault !== 'none') return '故障锁定，自动灌溉已暂停';
   if (irrigation.automaticPaused) return '全局自动已暂停';
   return status.automaticConfigured ? '已配置自动灌溉' : '各分区自动模式已关闭';
 }
@@ -236,16 +239,18 @@ function updateHomeAutomation() {
   const summary = $('#home-auto-note');
   if (!summary) return;
   summary.textContent = '';
-  if (!stateLive || !irrigation || irrigation.automaticPaused || irrigation.fault !== 'none') return;
-  const next = irrigation.phase === 'idle' && irrigation.stateReliable && status?.utcSeconds != null ? homeAutomation.reduce((nearest, zone) => {
-    const seconds = zone.autoRuntime?.nextScheduleSeconds;
-    return seconds != null && (!nearest || seconds < nearest.autoRuntime.nextScheduleSeconds) ? zone : nearest;
-  }, null) : null;
+  if (!stateLive || !irrigation) return;
+  const next = homeAutomation.reduce((nearest, zone) => {
+    const plan = zone.autoRuntime?.nextPlan;
+    return plan && (!nearest || plan.utcSeconds < nearest.autoRuntime.nextPlan.utcSeconds) ? zone : nearest;
+  }, null);
   if (next) {
-    const plan = next.autoRuntime;
-    summary.textContent = `${next.name} · 今日下一计划 ${minuteToText(plan.nextMinuteOfDay)} · 约 ${remainingTime(plan.nextScheduleSeconds)} 后`;
+    const runtime = next.autoRuntime;
+    const rule = next.rule.schedule.find(entry => entry.minuteOfDay === runtime.nextPlan.minuteOfDay);
+    summary.textContent = `${next.name} · ${rule ? scheduleText(rule) + ' · ' : ''}下一计划 ${nextPlanText(runtime, !rule)}。以届时额度及设备状态为准。`;
     return;
   }
+  if (irrigation.automaticPaused || irrigation.fault !== 'none') return;
   const smart = homeAutomation.find(zone => zone.autoMode === 'smart');
   if (smart) summary.textContent = `${smart.name} · ${automaticStateText(smart.autoRuntime, irrigation)}`;
 }
@@ -262,13 +267,13 @@ function updateStatusViews() {
   if ($('#summary')) {
     const device = status.bootStatus === 'ready' && (irrigation.phase !== 'idle' || !irrigation.stateReliable || irrigation.group)
       ? executionPhase(irrigation) : enumText(bootNames, status.bootStatus);
-    const locked = irrigation.fault !== 'none' ? ' · 故障锁定' : '';
     $('#summary').innerHTML = `
-      <div class="summary-group"><span class="muted">设备状态</span><strong>${device}${locked}</strong>
+      <div class="summary-group"><span class="muted">设备状态</span><strong>${device}</strong>
       ${irrigation.outputAvailable === false ? '<p class="description">泵输出不可用</p>' : ''}</div>
       <div class="summary-group"><span class="muted">自动灌溉</span><strong>${autoText()}</strong><p class="description" id="home-auto-note"></p></div>
       <div class="summary-group"><span class="muted">今日已用额度</span><strong>${display(status.todayUsedMl, ' mL')}</strong></div>
-      ${irrigation.automaticPaused ? '<a class="button secondary" href="#irrigation">查看与恢复自动灌溉</a>' : ''}
+      ${irrigation.automaticPaused ? `<a class="button secondary" href="#irrigation">${irrigation.fault === 'none' ?
+        '查看与恢复自动灌溉' : '查看故障'}</a>` : ''}
       <a class="button secondary" href="#history">查看记录</a>`;
     $('#home-execution').innerHTML = stateLive && irrigation.active ? executionDetails(irrigation.active, irrigation.group) : '';
     updateHomeAutomation();
@@ -750,8 +755,8 @@ function renderExecution() {
     <div class="summary-group"><span class="muted">自动与故障</span><strong>${autoText()}</strong>
     <p class="description">${enumText(faultNames, fault)}${runtimeSaveFailed ? ' · 关键状态保存失败' : ''}</p></div>`;
   const canAct = stateLive && phase === 'idle' && pumpsVerifiedOff && stateReliable && status?.bootStatus === 'ready';
-  $('#resume').hidden = !automaticPaused;
-  $('#resume').disabled = !canAct || fault !== 'none';
+  $('#resume').hidden = !automaticPaused || fault !== 'none';
+  $('#resume').disabled = !canAct;
   $('#unlock').hidden = fault === 'none';
   $('#unlock').disabled = !canAct;
 }
@@ -878,10 +883,27 @@ async function observeRequests() {
 }
 
 async function historyPage(version, older = false) {
-  const [data, device] = await Promise.all([
-    api('/history/irrigation' + (older ? '?beforeExecutionId=' + historyCursor : '')),
-    status ?? api('/status'),
-  ]);
+  if (!$('#irrigation-history')) {
+    page.innerHTML = heading(titles.history) + '<div id="monitoring-history"></div>' +
+      '<section class="section"><h2>灌溉记录</h2><div id="irrigation-history"></div></section>';
+    mountMonitoringHistory($('#monitoring-history'), () => version === pageVersion, () => status?.utcOffsetMinutes ?? 0);
+  }
+  const list = $('#irrigation-history');
+  const load = older => historyPage(version, older);
+  let data, device;
+  try {
+    [data, device] = await Promise.all([
+      api('/history/irrigation' + (older ? '?beforeExecutionId=' + historyCursor : '')),
+      status ?? api('/status'),
+    ]);
+  } catch (error) {
+    if (version !== pageVersion) return;
+    if (!$('#history-feedback', list)) list.innerHTML = '<p id="history-feedback" class="feedback" role="status" hidden></p>' +
+      '<button type="button" class="secondary">重新读取灌溉记录</button>';
+    feedback($('#history-feedback', list), explain(error), 'error');
+    $('button', list).onclick = () => load(false);
+    return;
+  }
   if (version !== pageVersion) return;
   status ??= device;
   historyCursor = data.nextBeforeExecutionId;
@@ -890,19 +912,16 @@ async function historyPage(version, older = false) {
     <td>${enumText(resultNames, row.result)} · ${enumText(stopReasons, row.stopReason)}</td>
     <td>${row.actualDurationMs == null ? '未知' : row.actualDurationMs / 1000 + ' 秒'}</td>
     <td>${row.estimatedVolumeMl == null ? '未知' : Number(row.estimatedVolumeMl.toFixed(2)) + ' mL'}</td></tr>`).join('');
-  page.innerHTML = heading(titles.history, '可靠结算后生成的真实记录。',
-    '<button type="button" id="latest-history" class="secondary">刷新最新记录</button>') +
-    `<div class="card table-wrap">${rows ? `<table><thead><tr><th>开始时间</th><th>分区</th><th>灌溉方式</th>
+  list.innerHTML = `<div class="card table-wrap">${rows ? `<table><thead><tr><th>开始时间</th><th>分区</th><th>灌溉方式</th>
     <th>目标水量</th><th>结果与结束原因</th><th>确认运行时长</th><th>估算水量</th></tr></thead><tbody>${rows}</tbody></table>` :
     '<p class="muted">暂无灌溉记录。执行并结算一次灌溉后，记录会出现在这里。</p>'}</div>
-    <div class="actions">${historyCursor ? '<button type="button" class="secondary" id="older-history">较早记录</button>' : ''}</div>
+    <div class="actions"><button type="button" id="latest-history" class="secondary">刷新最新记录</button>
+      ${historyCursor ? '<button type="button" class="secondary" id="older-history">较早记录</button>' : ''}</div>
     ${data.limited ? '<p class="description section">当前仅显示设备保留的近期查询范围。</p>' : ''}
-    <p id="history-feedback" class="feedback" role="status" hidden></p><p class="description section">环境曲线和 CSV 导出将在后续阶段提供。</p>`;
-  const load = older => historyPage(version, older).catch(error => {
-    if (version === pageVersion) feedback($('#history-feedback'), explain(error), 'error');
-  });
-  $('#latest-history').addEventListener('click', () => load(false));
-  $('#older-history')?.addEventListener('click', () => load(true));
+    <p id="history-feedback" class="feedback" role="status" hidden></p>`;
+  $('#latest-history').onclick = () => load(false);
+  const olderButton = $('#older-history');
+  if (olderButton) olderButton.onclick = () => load(true);
 }
 
 function offsetText(offset) {
@@ -1022,8 +1041,9 @@ async function renderFirmwareCard(pageId) {
   if (pageId !== pageVersion || !current) return;
   page.insertAdjacentHTML('beforeend', `<section class="card section"><h2>固件升级</h2>
     <dl>${detail('当前软件版本', safe(current.version))}${detail('运行分区', safe(current.slot ?? '—'))}
-    ${detail('构建标识', safe(current.build?.slice(0, 12) ?? '—'))}</dl>
-    <form id="firmware-form"><label>选择应用固件<input type="file" name="image" accept=".bin" required></label>
+    </dl><details class="device-diagnostics"><summary>技术详情</summary><dl>${detail('固件指纹', safe(current.build ?? '—'))}</dl></details>
+    <p class="description section">升级会暂停自动灌溉。升级后请检查设备，再到灌溉管理恢复自动灌溉。</p>
+    <form id="firmware-form"><label>选择固件文件<input type="file" name="image" accept=".bin" required></label>
     <div class="actions"><button>确认升级</button></div>
     <progress aria-label="固件上传进度" max="100" value="0" hidden></progress>
     <p class="feedback" role="status" hidden></p></form></section>`);
@@ -1033,8 +1053,9 @@ async function renderFirmwareCard(pageId) {
   const message = $('.feedback', form);
   if (current.state !== 'idle') {
     button.disabled = true;
-    feedback(message, current.state === 'boot_failed' ? '启动确认失败，请通过 USB 检查设备。' :
-      '设备正在升级或确认启动，请稍后刷新设置页面。', 'warn');
+    const states = { boot_failed: '设备未能通过启动检查，请检查设备。', checking: '设备正在检查新版本能否正常运行。',
+      restarting: '设备即将重启，请稍后重新连接。', uploading: '设备正在接收和校验固件。' };
+    feedback(message, states[current.state] ?? '设备正在处理升级，请稍后刷新设置页面。', 'warn');
   }
   form.addEventListener('submit', async event => {
     event.preventDefault();
@@ -1053,7 +1074,7 @@ async function renderFirmwareCard(pageId) {
         progress.value = Math.floor(bytes * 100 / file.size);
         feedback(message, bytes >= file.size ? '上传完成，正在等待设备完成写入和校验…' : '正在上传固件…');
       });
-      feedback(message, '镜像已写入，等待设备重启并确认运行版本…');
+      feedback(message, '固件已写入，正在等待设备重启并确认新版本…');
       const until = Date.now() + 70000;
       while (Date.now() < until && pageId === pageVersion) {
         await new Promise(resolve => setTimeout(resolve, 1500));
@@ -1061,7 +1082,7 @@ async function renderFirmwareCard(pageId) {
         if (running?.confirmed && running.build === expected.build &&
             running.slot === expected.slot && running.version === expected.version) {
           const details = form.closest('section').querySelectorAll('dd');
-          [running.version, running.slot, running.build.slice(0, 12)].forEach((value, i) => {
+          [running.version, running.slot, running.build].forEach((value, i) => {
             details[i].textContent = value;
           });
           feedback(message, `已确认 ${running.version} 上线。请检查设备后主动恢复自动灌溉。`);

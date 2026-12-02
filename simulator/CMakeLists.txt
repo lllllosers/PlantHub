@@ -17,7 +17,8 @@ add_executable(PlantHubSimulator
     ../src/web/WebApi.cpp
     ../src/web/HttpInput.cpp
     ../src/platform/storage/SnapshotCodec.cpp
-    ../src/platform/storage/HistoryFormat.cpp)
+    ../src/platform/storage/HistoryFormat.cpp
+    ../src/platform/storage/MonitoringHistory.cpp)
 target_include_directories(PlantHubSimulator PRIVATE ../src)
 target_compile_definitions(PlantHubSimulator PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(PlantHubSimulator PRIVATE ws2_32)

@@ -4,6 +4,7 @@
 #include <unity.h>
 
 #include "core/irrigation/Irrigation.h"
+#include "core/irrigation/Schedule.h"
 
 using namespace planthub::core;
 
@@ -774,6 +775,8 @@ void test_scheduled_conflicts_use_trigger_order_then_zone_id() {
     for (auto& zone : config.zones) {
         zone.rule.mode = AutoMode::Scheduled;
     }
+    config.zones[0].rule.schedule[0] = {1, 30, ScheduleRepeat::Weekly, 0, 0b0010000};
+    config.zones[0].rule.schedule[1] = {2, 30, ScheduleRepeat::Interval, 1, 0, 3};
     Irrigation engine(channels, Recovery::FirstInitialization, 0);
     clock(engine, config, 0, day + 59);
     clock(engine, config, 1'000, day + 60);
@@ -796,6 +799,49 @@ void test_scheduled_conflicts_use_trigger_order_then_zone_id() {
     TEST_ASSERT_EQUAL_UINT16(2, engine.activePlan()->request.trigger->minute);
     complete(engine, start(engine, config));
     expect(Rejection::StaleTrigger, engine.acceptAutomatic(config));
+}
+
+void test_repeat_uses_calendar_dates_and_does_not_backfill() {
+    const auto date = [](std::string_view value) { return *parseCalendarDate(value); };
+    const auto anchored = static_cast<std::int32_t>(date("2024-02-28"));
+    const ScheduledDose interval{1, 30, ScheduleRepeat::Interval, anchored, 0, 3};
+    TEST_ASSERT_EQUAL_INT64(anchored, *nextScheduleDay(interval, anchored - 1));
+    TEST_ASSERT_EQUAL_INT64(date("2024-03-02"), *nextScheduleDay(interval, date("2024-02-29")));
+    TEST_ASSERT_FALSE(parseCalendarDate("2100-02-29"));
+    TEST_ASSERT_EQUAL_STRING("2000-02-29", calendarDate(date("2000-02-29")).c_str());
+    const ScheduledDose weekly{1, 30, ScheduleRepeat::Weekly, 0, 0b0010101};
+    TEST_ASSERT_EQUAL_INT64(date("2024-01-01"), *nextScheduleDay(weekly, date("2023-12-30")));
+    TEST_ASSERT_EQUAL_INT64(date("2024-01-03"), *nextScheduleDay(weekly, date("2024-01-02")));
+    const auto dec31 = date("2024-12-31");
+    const ScheduledDose once{1, 30, ScheduleRepeat::Once, static_cast<std::int32_t>(dec31)};
+    TEST_ASSERT_FALSE(nextScheduleDay(once, date("2025-01-01")));
+    auto config = configuration();
+    auto& rule = config.zones[1].rule;
+    rule.mode = AutoMode::Scheduled;
+    rule.schedule = {once, weekly};
+    TEST_ASSERT_TRUE(validateConfig(config, channels).error == ConfigError::DuplicateScheduleMinute);
+    rule.schedule = {once};
+    config.utcOffsetMinutes = 480;
+    const auto localMidnight = dec31 * secondsPerDay - 480 * 60;
+    TEST_ASSERT_EQUAL_INT64(localMidnight + 60, nextPlannedSchedule(rule, localMidnight + 59, 480)->utc);
+    TEST_ASSERT_FALSE(nextPlannedSchedule(rule, localMidnight + 60, 480));
+
+    for (const auto& spec : {once, weekly, interval, ScheduledDose{1, 30}}) {
+        rule.schedule = {spec};
+        const auto match = *nextScheduleDay(spec, anchored);
+        for (const auto dayOffset : {-1, 0, 1}) {
+            const auto local = match + dayOffset;
+            const auto midnight = local * secondsPerDay - 480 * 60;
+            const bool due = nextScheduleDay(spec, local) == local;
+            Irrigation engine(channels, Recovery::FirstInitialization, 0);
+            clock(engine, config, 0, midnight + 59);
+            clock(engine, config, 1'000, midnight + 60);
+            expect(due ? Rejection::None : Rejection::StaleTrigger, engine.acceptAutomatic(config));
+            Irrigation rebooted(channels, Recovery::FirstInitialization, 0);
+            clock(rebooted, config, 0, midnight + 60);
+            expect(Rejection::StaleTrigger, rebooted.acceptAutomatic(config));
+        }
+    }
 }
 
 void test_dense_schedules_wait_independently_and_expire_at_the_same_age() {
@@ -1205,6 +1251,7 @@ int main() {
     RUN_TEST(test_automatic_modes_share_manual_quota_and_respect_pause);
     RUN_TEST(test_cooling_from_manual_and_scheduled_survives_mode_change_and_reboot);
     RUN_TEST(test_scheduled_conflicts_use_trigger_order_then_zone_id);
+    RUN_TEST(test_repeat_uses_calendar_dates_and_does_not_backfill);
     RUN_TEST(test_dense_schedules_wait_independently_and_expire_at_the_same_age);
     RUN_TEST(test_waiting_schedule_is_discarded_on_lost_time_stop_fault_config_or_restart);
     RUN_TEST(test_waiting_schedule_is_discarded_at_window_or_day_end);

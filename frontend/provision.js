@@ -90,7 +90,11 @@ async function scan() {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'secondary';
-        button.textContent = `${network.ssid} · ${network.rssi} dBm · ${network.encrypted ? '加密' : '开放'}`;
+        const name = document.createElement('span');
+        name.textContent = network.ssid;
+        const details = document.createElement('small');
+        details.textContent = `${network.rssi} dBm · ${network.encrypted ? '加密' : '开放'}`;
+        button.append(name, details);
         button.setAttribute('aria-pressed', String(ssid.readOnly && ssid.value === network.ssid));
         button.addEventListener('click', () => selectNetwork(button, network));
         networks.append(button);

@@ -31,6 +31,8 @@ public:
     bool list(HistoryKind kind, const FileVisitor& visit, std::optional<std::size_t> entryLimit = {}) const;
     bool stream(HistoryKind kind, std::string_view filename, const ChunkVisitor& visit,
                 std::optional<std::size_t> tailBytes = {}) const;
+    std::optional<std::size_t> readMonitoring(std::string_view filename, std::size_t offset,
+                                             char* buffer, std::size_t length) const;
 
 private:
     HistoryStatus append(HistoryKind kind, std::optional<core::UtcSeconds> utc,

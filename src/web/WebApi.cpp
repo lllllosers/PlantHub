@@ -1,5 +1,6 @@
 #include "WebApi.h"
 #include "JsonInput.h"
+#include "core/irrigation/Schedule.h"
 
 #include <array>
 #include <limits>
@@ -94,6 +95,7 @@ constexpr std::string_view faults[] = {
     "none", "unknown_delivery", "device", "excess_delivery", "accounting_overflow", "identity_exhausted"
 };
 constexpr std::string_view modes[] = {"off", "scheduled", "smart"};
+constexpr std::string_view repeatNames[] = {"daily", "once", "weekly", "interval"};
 constexpr std::string_view boots[] = {
     "waiting_for_pumps", "initializing", "ready", "storage_unavailable", "accounting_binding_conflict", "pump_unavailable"
 };
@@ -191,8 +193,23 @@ IrrigationRule readRule(const Fields& fields) {
     rule.smartDoseMl = nullable<VolumeMl>(required(fields, "smartDoseMl"));
     rule.cooldownMs = nullable<DurationMs>(required(fields, "cooldownMs"));
     for (const auto& entry : list(required(fields, "schedule"), 1440)) {
-        rule.schedule.push_back({numeric<std::uint16_t>(entry["minuteOfDay"]),
-                                 nullable<VolumeMl>(required(entry.fields, "targetVolumeMl"))});
+        ScheduledDose dose{numeric<std::uint16_t>(entry["minuteOfDay"]),
+                           nullable<VolumeMl>(required(entry.fields, "targetVolumeMl"))};
+        if (const auto repeat = entry.fields.find("repeat"); repeat != entry.fields.end()) {
+            if (repeat->second.kind != Kind::String) throw InvalidFields{};
+            const auto mode = std::find(std::begin(repeatNames), std::end(repeatNames), repeat->second.text);
+            if (mode == std::end(repeatNames)) throw InvalidFields{};
+            dose.repeat = static_cast<ScheduleRepeat>(mode - std::begin(repeatNames));
+        }
+        if (dose.repeat == ScheduleRepeat::Once || dose.repeat == ScheduleRepeat::Interval) {
+            const auto& date = required(entry.fields, "startDate");
+            const auto day = date.kind == Kind::String ? parseCalendarDate(date.text) : std::nullopt;
+            if (!day) throw InvalidFields{};
+            dose.startDay = static_cast<std::int32_t>(*day);
+        }
+        if (dose.repeat == ScheduleRepeat::Weekly) dose.weekdays = numeric<std::uint8_t>(entry["weekdays"]);
+        if (dose.repeat == ScheduleRepeat::Interval) dose.intervalDays = numeric<std::uint16_t>(entry["intervalDays"]);
+        rule.schedule.push_back(dose);
     }
     return rule;
 }
@@ -207,7 +224,11 @@ std::string renderRule(const IrrigationRule& rule) {
     appendMember(result, "smartDoseMl", number(rule.smartDoseMl));
     appendMember(result, "cooldownMs", number(rule.cooldownMs));
     appendMember(result, "schedule", array(rule.schedule, [](const auto& item) {
-        return object({{"minuteOfDay", number(item.minuteOfDay)}, {"targetVolumeMl", number(item.targetVolumeMl)}});
+        return object({{"minuteOfDay", number(item.minuteOfDay)}, {"targetVolumeMl", number(item.targetVolumeMl)},
+                       {"repeat", quote(name(item.repeat, repeatNames))},
+                       {"startDate", item.repeat == ScheduleRepeat::Once || item.repeat == ScheduleRepeat::Interval ?
+                           quote(calendarDate(item.startDay)) : "null"},
+                       {"weekdays", number(item.weekdays)}, {"intervalDays", number(item.intervalDays)}});
     }));
     result += '}';
     return result;
@@ -272,7 +293,7 @@ Response configResponse(app::ConfigResult result, int status, std::string body) 
         "unknown_pump", "sensor_already_bound", "pump_already_bound", "invalid_representative_sensor",
         "too_few_group_members", "duplicate_group_member", "invalid_auto_mode", "invalid_dose_or_limit",
         "invalid_schedule_minute", "duplicate_schedule_minute", "invalid_moisture_threshold",
-        "invalid_consecutive_count", "invalid_cooldown"
+        "invalid_consecutive_count", "invalid_cooldown", "invalid_schedule_repeat"
     };
     if (result.status == app::ConfigChange::Invalid) {
         return {422, object({{"error", object({{"code", quote(name(result.validation.error, reasons))},
@@ -498,6 +519,12 @@ std::string renderZone(const SystemConfig& config, const IrrigationZone& zone,
         appendMember(automatic, "nextScheduleSeconds", number(nextScheduleSeconds));
         appendMember(automatic, "nextSampleMs", zone.rule.mode == AutoMode::Smart ?
             number(scheduler.nextSampleIn(now.monotonicMs)) : "null");
+        const auto planned = now.utc ? nextPlannedSchedule(zone.rule, *now.utc, config.utcOffsetMinutes) : std::nullopt;
+        appendMember(automatic, "nextPlan", planned ? object({
+            {"utcSeconds", number(planned->utc)}, {"targetVolumeMl", number(planned->dose->targetVolumeMl)},
+            {"minuteOfDay", number(planned->dose->minuteOfDay)},
+            {"withinWindow", boolean(window.allows(planned->dose->minuteOfDay))}
+        }) : "null");
         appendMember(automatic, "sampleIntervalMs", number(config.sampleIntervalMs));
         appendMember(automatic, "utcOffsetMinutes", number(config.utcOffsetMinutes));
         appendMember(automatic, "windowEnabled", boolean(window.enabled));
@@ -887,6 +914,33 @@ Response handleApi(const Request& request, const ApiContext& context) try {
                                  {"dashboardRefreshMs", config ? number(config->config.dashboardRefreshMs) : number(5000)}})};
         }
         if (path == "/monitoring/latest" && query.empty()) return {200, monitor(scheduler_.monitoring())};
+        if (path == "/history/monitoring") {
+            constexpr std::string_view metrics[] = {"soil", "temperature", "humidity", "vpd"};
+            if (query.substr(0, 6) != "hours="sv) return error(422, "invalid_history_query");
+            const auto metricStart = query.find("&metric=");
+            if (metricStart == std::string_view::npos) return error(422, "invalid_history_query");
+            const auto hours = parseNumber<unsigned>(query.substr(6, metricStart - 6));
+            auto metricName = query.substr(metricStart + 8);
+            const auto sensorStart = metricName.find("&sensorId=");
+            const auto sensor = sensorStart == std::string_view::npos ? std::optional<EntityId>(0) :
+                parseNumber<EntityId>(metricName.substr(sensorStart + 10));
+            metricName = metricName.substr(0, sensorStart);
+            const auto metric = std::find(std::begin(metrics), std::end(metrics), metricName);
+            if (!hours || (*hours != 24 && *hours != 168 && *hours != 336) || !sensor ||
+                metric == std::end(metrics) || (metric == std::begin(metrics) ? !*sensor : sensorStart != std::string_view::npos)) {
+                return error(422, "invalid_history_query");
+            }
+            if (!now.utc || !validCalendarDay(localTime(*now.utc, 0)->day) ||
+                !validCalendarDay(localTime(*now.utc - *hours * 3600, 0)->day)) {
+                return error(503, "history_time_unknown");
+            }
+            if (!context.monitoringHistory) return error(503, "history_read_failed");
+            static const SystemConfig defaults;
+            const auto& monitoring = config ? config->config : defaults;
+            const auto interval = std::max(monitoring.sampleIntervalMs, monitoring.historySampleIntervalMs);
+            return context.monitoringHistory({*hours, static_cast<app::HistoryMetric>(metric - std::begin(metrics)),
+                                              *sensor}, *now.utc, interval);
+        }
         if (path == "/settings" && query.empty()) {
             return config ? Response{200, settings(config->config)} : error(503, "configuration_unavailable");
         }
@@ -992,5 +1046,14 @@ Response handleApi(const Request& request, const ApiContext& context) try {
     return error(422, "invalid_fields");
 }
 
+
+Response renderMonitoringHistory(UtcSeconds start, UtcSeconds end, bool limited,
+                                 const std::vector<app::MonitoringPoint>& points) {
+    return {200, object({{"startUtc", number(start)}, {"endUtc", number(end)},
+                         {"limited", boolean(limited)},
+                         {"points", array(points, [](const auto& point) {
+                             return "[" + number(point.utc) + "," + number(point.value) + "," + boolean(point.gap) + "]";
+                         })}})};
+}
 
 }  // namespace planthub::web

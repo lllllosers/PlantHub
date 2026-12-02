@@ -1,4 +1,5 @@
 #include "Api.h"
+#include "platform/storage/MonitoringHistory.h"
 #include "platform/devices/RevBSensors.h"
 #include "web/JsonInput.h"
 
@@ -114,6 +115,7 @@ Response staticFile(const Request& request, const fs::path& frontend) {
         {"/api.js", {"api.js", "text/javascript; charset=utf-8"}},
         {"/presentation.js", {"presentation.js", "text/javascript; charset=utf-8"}},
         {"/management.js", {"management.js", "text/javascript; charset=utf-8"}},
+        {"/history.js", {"history.js", "text/javascript; charset=utf-8"}},
         {"/simulation.js", {"simulation.js", "text/javascript; charset=utf-8"}},
         {"/plant.svg", {"plant.svg", "image/svg+xml"}}
     };
@@ -156,7 +158,24 @@ Response Api::handle(const Request& request) {
         [this](auto before, auto limit, bool latest) -> std::optional<web::HistoryPage> {
             return web::HistoryPage{storage_.history.irrigationRows(before, limit, latest)};
         }, &requestTickets_, {platform::ads1115VoltsPerCount, platform::ads1115MinRaw, platform::ads1115MaxRaw,
-                              &board::soilAdcChannels, nullptr}});
+                              &board::soilAdcChannels, nullptr},
+        [this](auto query, auto end, auto interval) -> Response {
+            platform::MonitoringHistory history(query, end, interval);
+            const auto read = [&](std::string_view name, std::size_t offset, char* buffer, std::size_t length)
+                -> std::optional<std::size_t> {
+                const auto path = storage_.history.directory / "monitoring" / std::string(name);
+                std::error_code ec;
+                if (!fs::exists(path, ec)) return ec ? std::nullopt : std::optional<std::size_t>(0);
+                std::ifstream file(path, std::ios::binary);
+                if (!file.seekg(offset)) return {};
+                file.read(buffer, length);
+                return file.bad() ? std::nullopt : std::optional<std::size_t>(file.gcount());
+            };
+            while (!history.complete()) {
+                if (!history.step(read)) return error(503, "history_read_failed");
+            }
+            return web::renderMonitoringHistory(history.start(), history.end(), history.limited(), history.points());
+        }});
 }
 
 }  // namespace planthub::simulator

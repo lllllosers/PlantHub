@@ -5,9 +5,11 @@
 #include "platform/esp32/network/Esp32Clock.h"
 #include "platform/esp32/network/Esp32Network.h"
 #include "platform/esp32/storage/LittleFsHistory.h"
+#include "platform/storage/MonitoringHistory.h"
 #include "web/HttpInput.h"
 #include "web/WebAccess.h"
 #include <WebServer.h>
+#include <memory>
 
 namespace planthub::platform {
 
@@ -18,6 +20,7 @@ public:
 
     void start();
     void service();
+    void serviceMonitoringHistory();
     const char* authorizeProvisioning(std::uint64_t authorization);
     std::optional<StationConfigResult> lastStationResult() const { return lastStationResult_; }
 
@@ -44,6 +47,14 @@ private:
     void applyStation();
     std::optional<web::HistoryPage> readHistory(std::optional<core::ExecutionId> before, std::size_t limit,
                                                 bool latestPerZone) const;
+    web::Response readMonitoring(application::MonitoringQuery query, core::UtcSeconds end, core::DurationMs interval);
+
+    struct MonitoringJob {
+        application::MonitoringQuery query;
+        core::MonotonicMs lastPoll;
+        std::unique_ptr<MonitoringHistory> data;
+        bool failed = false;
+    };
 
     application::IrrigationScheduler& scheduler_;
     const Esp32Clock& clock_;
@@ -64,6 +75,7 @@ private:
     std::optional<StationChange> pending_;
     core::MonotonicMs applyAt_ = 0;
     std::optional<StationConfigResult> lastStationResult_;
+    std::optional<MonitoringJob> monitoringJob_;
 };
 
 }  // namespace planthub::platform

@@ -416,6 +416,14 @@ void test_automation_api_reports_time_from_device_clock_and_previous_collection(
     TEST_ASSERT_EQUAL(200, view.status);
     TEST_ASSERT_NOT_EQUAL(std::string::npos, view.body.find("\"nextMinuteOfDay\":301,\"nextScheduleSeconds\":45,\"nextSampleMs\":null"));
     TEST_ASSERT_NOT_EQUAL(std::string::npos, view.body.find("\"nextScheduleSeconds\":null,\"nextSampleMs\":45000"));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, view.body.find("\"repeat\":\"daily\""));
+    device.irrigation().stopAll();
+    device.tick(4);
+    const auto paused = web::handleApi(request, context);
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, paused.body.find("\"state\":\"paused\""));
+    TEST_ASSERT_NOT_EQUAL(std::string::npos, paused.body.find("\"nextPlan\":{\"utcSeconds\":"));
+    TEST_ASSERT_TRUE(device.irrigation().resumeAutomatic());
+    device.tick(4);
     device.clock.trusted = false;
     const auto unknown = web::handleApi(request, context);
     TEST_ASSERT_EQUAL(std::string::npos, unknown.body.find("\"nextScheduleSeconds\":45"));

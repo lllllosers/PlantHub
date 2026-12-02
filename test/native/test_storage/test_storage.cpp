@@ -6,6 +6,8 @@
 
 #include "../test_application/Simulation.h"
 #include "platform/storage/HistoryFormat.h"
+#include "platform/storage/MonitoringHistory.h"
+#include "core/irrigation/Schedule.h"
 #include "platform/storage/RuntimeSave.h"
 #include "platform/storage/SnapshotTransaction.h"
 
@@ -66,6 +68,88 @@ using Cut = StorageImage::Cut;
 constexpr auto unselectedCandidateCuts = {Cut::BeforeCandidate, Cut::TornCandidate,
                                           Cut::CandidateCommitFailed, Cut::BeforeSelection};
 
+void test_monitoring_query_reads_only_requested_days_and_breaks_gaps() {
+    const auto day = *parseCalendarDate("2024-02-29") * secondsPerDay;
+    const auto end = day + 1800;
+    std::string csv(historyHeader(HistoryKind::Monitoring));
+    const auto add = [&](UtcSeconds utc, EntityId sensor, std::optional<float> value, ReadingStatus status) {
+        csv += *monitoringCsv({1, utc, SoilReading{sensor, 100, value, status}});
+    };
+    add(day + 60, 1, 0, ReadingStatus::Valid);
+    add(day + 360, 2, 71, ReadingStatus::Valid);
+    add(day + 360, 1, 42, ReadingStatus::Invalid);
+    add(day + 660, 1, 55, ReadingStatus::Valid);
+    add(day + 1260, 1, 65, ReadingStatus::Valid);
+    add(day + 1860, 1, 99, ReadingStatus::Valid);
+    csv += *monitoringCsv({1, day + 60, AirReading{27.5, 68.0, 1.15, ReadingStatus::Valid}});
+    std::vector<std::string> files;
+    const auto read = [&](std::string_view file, std::size_t offset, char* bytes, std::size_t count)
+        -> std::optional<std::size_t> {
+        files.emplace_back(file);
+        if (file != "2024-02-29.csv" || offset >= csv.size()) return 0;
+        const auto size = std::min(count, csv.size() - offset);
+        csv.copy(bytes, size, offset);
+        return size;
+    };
+    MonitoringHistory soil({24, HistoryMetric::Soil, 1}, end, 240'000);
+    while (!soil.complete()) TEST_ASSERT_TRUE(soil.step(read));
+    TEST_ASSERT_EQUAL_UINT32(2, files.size());
+    TEST_ASSERT_EQUAL_STRING("2024-02-28.csv", files.front().c_str());
+    const auto points = soil.points();
+    TEST_ASSERT_EQUAL_UINT32(4, points.size());
+    TEST_ASSERT_FLOAT_WITHIN(.001, 0, *points[0].value);
+    TEST_ASSERT_FALSE(points[1].value);
+    TEST_ASSERT_TRUE(points[2].gap);
+    TEST_ASSERT_TRUE(points[3].gap);
+    MonitoringHistory condensed({336, HistoryMetric::Soil, 1}, end, 240'000);
+    while (!condensed.complete()) TEST_ASSERT_TRUE(condensed.step(read));
+    const auto condensedPoints = condensed.points();
+    TEST_ASSERT_EQUAL_UINT32(1, condensedPoints.size());
+    TEST_ASSERT_FLOAT_WITHIN(.001, 65, *condensedPoints[0].value);
+    TEST_ASSERT_TRUE(condensedPoints[0].gap);
+    for (const auto& [metric, value] : std::array<std::pair<HistoryMetric, float>, 3>{{
+        {HistoryMetric::Temperature, 27.5f}, {HistoryMetric::Humidity, 68.f}, {HistoryMetric::Vpd, 1.15f}}}) {
+        files.clear();
+        MonitoringHistory air({336, metric, 0}, end, 240'000);
+        while (!air.complete()) TEST_ASSERT_TRUE(air.step(read));
+        TEST_ASSERT_EQUAL_UINT32(15, files.size());
+        const auto samples = air.points();
+        TEST_ASSERT_EQUAL_UINT32(1, samples.size());
+        TEST_ASSERT_FLOAT_WITHIN(.001, value, *samples.front().value);
+    }
+    MonitoringHistory empty({168, HistoryMetric::Soil, 999}, end, 240'000);
+    while (!empty.complete()) TEST_ASSERT_TRUE(empty.step(read));
+    TEST_ASSERT_TRUE(empty.points().empty());
+}
+
+void test_monitoring_query_bounds_chunk_and_daily_work() {
+    const auto start = *parseCalendarDate("2026-12-02") * secondsPerDay;
+    std::string csv(historyHeader(HistoryKind::Monitoring));
+    for (int second = 1; second <= 4'500; ++second) {
+        csv += *monitoringCsv({1, start + second, SoilReading{1, 100, 35, ReadingStatus::Valid}});
+    }
+    std::size_t largestOffset = 0;
+    unsigned calls = 0;
+    MonitoringHistory query({24, HistoryMetric::Soil, 1}, start + 7200, 1000);
+    while (!query.complete()) {
+        const auto before = calls;
+        TEST_ASSERT_TRUE(query.step([&](std::string_view file, std::size_t offset, char* bytes, std::size_t count)
+            -> std::optional<std::size_t> {
+            ++calls;
+            largestOffset = std::max(largestOffset, offset);
+            TEST_ASSERT_TRUE(count <= 4096);
+            if (file != "2026-12-02.csv") return 0;
+            const auto size = std::min(count, csv.size() - offset);
+            csv.copy(bytes, size, offset);
+            return size;
+        }));
+        TEST_ASSERT_EQUAL_UINT32(before + 1, calls);
+    }
+    TEST_ASSERT_TRUE(query.limited());
+    TEST_ASSERT_EQUAL_UINT32(128 * 1024, largestOffset);
+    TEST_ASSERT_TRUE(query.points().size() <= 288);
+}
+
 ConfigSnapshot completeConfig(EntityId count) {
     const auto base = simulation::twoPlants();
     ConfigSnapshot snapshot;
@@ -103,6 +187,42 @@ ChannelCapabilities channelsFor(EntityId count) {
         channels.pumpChannels.push_back(channel);
     }
     return channels;
+}
+
+void test_repeat_snapshot_upgrade_and_failed_candidate_preserve_selected_data() {
+    auto config = completeConfig(2);
+    const auto legacy = *encodeConfig(config);
+    TEST_ASSERT_EQUAL_UINT8(1, legacy[4]);
+    const auto opened = decodeConfig(legacy);
+    TEST_ASSERT_TRUE(opened.status == LoadStatus::Loaded);
+    TEST_ASSERT_TRUE(opened.snapshot->config.zones.back().rule.schedule.front().repeat == ScheduleRepeat::Daily);
+    TEST_ASSERT_TRUE(*encodeConfig(*opened.snapshot) == legacy);
+
+    const auto start = static_cast<std::int32_t>(*parseCalendarDate("2024-02-29"));
+    auto& schedule = config.config.zones.back().rule.schedule;
+    schedule = {{0, 5, ScheduleRepeat::Once, start}, {420, 12, ScheduleRepeat::Weekly, 0, 21},
+                {1250, 14, ScheduleRepeat::Interval, start, 0, 3}};
+    const auto updated = *encodeConfig(config);
+    TEST_ASSERT_EQUAL_UINT8(2, updated[4]);
+    for (const auto cut : unselectedCandidateCuts) {
+        StorageImage storage;
+        storage.slot(Kind::Config).selected = {LoadStatus::Loaded, Bank::A};
+        storage.payload(Kind::Config, Bank::A) = legacy;
+        storage.cut = cut;
+        SnapshotTransaction writer;
+        TEST_ASSERT_FALSE(writer.save(storage, Kind::Config, updated));
+        SnapshotTransaction reboot;
+        const auto retained = reboot.loadConfig(storage);
+        TEST_ASSERT_TRUE(retained.snapshot && *encodeConfig(*retained.snapshot) == legacy);
+        storage.cut = Cut::None;
+        TEST_ASSERT_TRUE(reboot.save(storage, Kind::Config, updated));
+        const auto saved = reboot.loadConfig(storage);
+        TEST_ASSERT_TRUE(saved.snapshot && *encodeConfig(*saved.snapshot) == updated);
+        TEST_ASSERT_EQUAL_INT32(start, saved.snapshot->config.zones.back().rule.schedule.back().startDay);
+        TEST_ASSERT_TRUE(saved.snapshot->config.zones.back().rule.schedule[1].repeat == ScheduleRepeat::Weekly);
+        TEST_ASSERT_TRUE(reboot.save(storage, Kind::Config, legacy));
+        TEST_ASSERT_TRUE(*encodeConfig(*reboot.loadConfig(storage).snapshot) == legacy);
+    }
 }
 
 constexpr RequestId highRequest = 0xf123456789abcdefULL;
@@ -255,7 +375,7 @@ void test_bad_snapshot_envelopes_and_invalid_format() {
     reseal(bytes);
     TEST_ASSERT_TRUE(decodeConfig(bytes).status == LoadStatus::Corrupt);
     bytes = valid;
-    bytes[4] = 2;
+    bytes[4] = 3;
     reseal(bytes);
     TEST_ASSERT_TRUE(decodeConfig(bytes).status == LoadStatus::Incompatible);
     bytes = valid;
@@ -747,6 +867,7 @@ void tearDown() {}
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_complete_config_and_expanded_config_round_trip);
+    RUN_TEST(test_repeat_snapshot_upgrade_and_failed_candidate_preserve_selected_data);
     RUN_TEST(test_runtime_round_trip_preserves_pending_accounting_and_independent_cooling);
     RUN_TEST(test_eight_group_receipts_and_retention_preserve_order_and_time_precision);
     RUN_TEST(test_bad_snapshot_envelopes_and_invalid_format);
@@ -760,6 +881,8 @@ int main() {
     RUN_TEST(test_write_failure_and_unavailable_worker_complete_with_failure);
     RUN_TEST(test_history_uses_original_sample_time_and_distinguishes_zero_from_missing);
     RUN_TEST(test_history_filename_and_full_day_retention_boundaries);
+    RUN_TEST(test_monitoring_query_reads_only_requested_days_and_breaks_gaps);
+    RUN_TEST(test_monitoring_query_bounds_chunk_and_daily_work);
     RUN_TEST(test_cleanup_clock_rejects_absent_time_rollback_and_discontinuous_jumps);
     RUN_TEST(test_capacity_pressure_cannot_bypass_clock_and_future_file_protection);
     RUN_TEST(test_capacity_fixtures_measure_formal_encoding);

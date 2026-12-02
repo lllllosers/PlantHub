@@ -16,6 +16,7 @@ using VolumeMl = std::uint32_t;
 using DurationMs = std::uint32_t;
 using MonotonicMs = std::uint64_t;
 using UtcSeconds = std::int64_t;
+using LocalDay = std::int64_t;
 using ExecutionId = std::uint64_t;
 
 template <typename Entity>
@@ -57,10 +58,15 @@ struct PumpChannel {
 };
 
 enum class AutoMode { Off, Scheduled, Smart };
+enum class ScheduleRepeat { Daily, Once, Weekly, Interval };
 
 struct ScheduledDose {
     std::uint16_t minuteOfDay = 1440;
     std::optional<VolumeMl> targetVolumeMl;
+    ScheduleRepeat repeat = ScheduleRepeat::Daily;
+    std::int32_t startDay = 0;
+    std::uint8_t weekdays = 0;  // 周一为最低位
+    std::uint16_t intervalDays = 0;
 };
 
 struct IrrigationRule {
