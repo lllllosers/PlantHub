@@ -37,6 +37,10 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 Windows 沙箱若无法创建 Core 目录的 `platforms.lock` 或启动 Xtensa，Codex 可通过单项沙箱外执行审批运行下方构建与测试。先核对现有工具及依赖，再按工具安装权限处理实际缺项。若 Native 报 `0xC0000139`，按[工具链](#工具链)核对 `libwinpthread-1.dll`，只在测试进程将正确的 MinGW `bin` 路径前置。
 
+2026-12-02 定向实测发现 esptool 5.1.0 的动态进度在本机倒序绘制。负责人对照普通 Python 进度条、esptool 原生进度条及临时取消光标上移后的显示，定位到 `D:\DevTools\PlatformIO\packages\tool-esptoolpy\esptool\logger.py` 的 `else f"{self.ansi_line_up_pos1}"`。负责人将这一处分支改为 `else ""`，同目录保留原文件 `logger.py.planthub-progress.original`。模拟进度恢复单行刷新，实际 `verify-flash` 校验通过。需要撤销时，由负责人用同目录备份恢复原文件。
+
+本轮曾在 PowerShell 重定向输出时因 GBK 无法编码进度字符中断烧录。恢复普通交互终端后重新烧录，独立 `verify-flash` 返回 `digest matched`。烧录结果以退出状态和独立校验为准。长期的进度与输出编码兼容列入 [V02-C](ROADMAP.md#v020-后续阶段)。
+
 ```powershell
 $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 & $plantHubPio run --disable-auto-clean -e planthub_rev_b
@@ -69,7 +73,11 @@ LittleFS 首次操作逐段确认历史分区完全为擦除态，再将 `pendin
 
 从仓库根目录用 PlatformIO 专用 Python 执行 `tools/PlantHub-Esptool.py`，其余参数沿用 esptool 命令。交互终端在同一行更新进度，重定向时自动使用低频静态进度。如果终端同一行刷新仍不稳定，在 esptool 参数前加 `--static-progress`。维护入口已核对本机 esptool 5.1.0，操作结果以命令退出状态和摘要校验为准。
 
-新增设备备份按 `backups/01号主控/`、`backups/02号主控/` 等编号归档。先在唯一临时路径完成读取并核对目标长度，再用 `tools/Save-PlantHubBackup.ps1` 指定主控编号、阶段、当前运行固件短哈希和备份类型（`full-flash`、`app0`、`app1`、`coredump`）。命名为 `日期时间_阶段_当前固件短哈希_备份类型.bin`，时间保留毫秒。脚本验证源、临时副本及最终文件的 SHA-256，确认后移除源文件。重名时保留已有文件和源文件。现存历史备份、转储及证据留在 Git 忽略的本地目录。
+本地归档按用途存放。设备备份放在 `backups/设备备份/<主控编号>/`，01 号主控的完整 Flash 归档位于 `v0.1.0-20261202/`。固件归档位于 `backups/固件归档/<版本>/`，现有 `v0.1.0/` 和 `v0.2.0-dev.1/`。故障诊断位于 `backups/故障诊断/`，现有 `20261201-栈异常与设备故障诊断/`。主要归档附本地 `备份说明.txt`，固件归档另有 `SHA256SUMS.txt`。全片备份及验收固件的校验值见 [Rev B 实物验收记录](../hardware/rev-b/README.md#v02-r1-与-v02-a-定向实物验收)。
+
+负责人提供的设备备份整理清单还列出 `20261201-基础联调通过/` 和 `20261201-正式实物验收前/`。本次收口未能在当前工作区核对这两处历史目录。
+
+现有 `tools/Save-PlantHubBackup.ps1` 仍按原路径 `backups/<主控编号>/` 和名称 `日期时间_阶段_当前固件短哈希_备份类型.bin` 输出。先在唯一临时路径完成读取并核对目标长度，再向工具指定主控编号、阶段、当前固件短哈希及备份类型（`full-flash`、`app0`、`app1`、`coredump`）。脚本校验临时副本和最终文件，成功后移除源文件，重名时保留已有文件和源文件。新目录与命名自动化列入 [V02-C](ROADMAP.md#v020-后续阶段)。本地设备镜像、配置和诊断归档留在 Git 忽略目录，整理现有归档须经负责人授权。
 
 ### HW04 转储只读取证
 
@@ -98,7 +106,7 @@ $elf = Read-Host '输入与转储对应的归档 firmware.elf 路径'
 
 ### M3-C3 定向实物验证
 
-2026-12-01 已完成 M3-C3 定向实物验收。验收镜像沿用功能源码提交 `b54d0d480484afd4226045b348828c62c4221ab6` 的 `planthub_rev_b` 正式构建。仓库根目录下 `backups/firmware/M3-C3-D-b54d0d4/` 在本地保留 `firmware.bin`、`firmware.elf`、`firmware.map` 和 `SHA256SUMS.txt`。已验收 BIN 为 **1,407,040 B**，SHA-256 为 `75355fa3d81232bf4497ee7bb8c377069c36f0f3efcff5692c1b3abc2644e9d0`。启动后 `RESOURCE STATUS` 的 ELF 标识以 `a27107f772f8112b` 开头。实测结果与保留事项见 [M3-C3 实物验收记录](../hardware/rev-b/README.md#m3-c3-定向实物验收)。以下清单供后续升级与定向复验使用。
+2026-12-01 已完成 M3-C3 定向实物验收。验收镜像沿用功能源码提交 `b54d0d480484afd4226045b348828c62c4221ab6` 的 `planthub_rev_b` 正式构建。仓库根目录下 `backups/固件归档/v0.1.0/` 在本地保留 `firmware.bin`、`firmware.elf`、`firmware.map` 和 `SHA256SUMS.txt`。已验收 BIN 为 **1,407,040 B**，SHA-256 为 `75355fa3d81232bf4497ee7bb8c377069c36f0f3efcff5692c1b3abc2644e9d0`。启动后 `RESOURCE STATUS` 的 ELF 标识以 `a27107f772f8112b` 开头。实测结果与保留事项见 [M3-C3 实物验收记录](../hardware/rev-b/README.md#m3-c3-定向实物验收)。以下清单供后续升级与定向复验使用。
 
 1. **升级与数据接续。** 经最终核验及负责人授权，先留存升级前的配置、标定、账本与历史核对值，并确认现有数据备份可恢复。只用 USB 供电，断开 12 V 动力及 MOS 控制线。用 `Get-FileHash -Algorithm SHA256` 核对归档 BIN。使用下节的 `esptool write-flash` 步骤，代入已校验的归档 BIN 与实际启动槽的偏移。原分区 `app0` 为 `0x10000`，`app1` 为 `0x410000`。只写实际 APP 槽，保留 NVS、LittleFS 和分区表。启动后核对 ELF 标识、已存 Wi-Fi、配置、标定、旧历史和额度日期与累计值，确认全局自动暂停。
 2. **HW01 扫描。** 家庭 Wi-Fi 在线时用 `AP START` 开启临时热点。手机访问 `192.168.4.1`，检查自动扫描、手动重扫、SSID、信号与加密状态，短暂离开再连接热点后确认查询恢复和手输入口。用 `AP STOP` 结束并确认家庭 Wi-Fi 保持可用。异常时记录串口 `STATUS` 的 `WIFI SCAN` 行，避开凭据。
