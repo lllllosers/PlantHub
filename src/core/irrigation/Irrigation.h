@@ -193,6 +193,7 @@ public:
     ExecutionTiming executionTiming(MonotonicMs sampledAt) const;
     AutomaticView automaticView(const SystemConfig& config, const IrrigationZone& zone,
                                 ClockSample sampled, const SensorReading* reading) const;
+    bool hasQueuedSchedule(EntityId zoneId, LocalDay day, std::uint16_t minute, ClockSample sampled) const;
     std::optional<VolumeMl> remaining(EntityId zoneId, VolumeMl dailyLimitMl) const;
 
     // 单次只允许一个保存，确认对应快照。应用元数据变更也可请求保存。

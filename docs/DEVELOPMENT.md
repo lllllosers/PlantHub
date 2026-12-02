@@ -39,7 +39,7 @@ Windows 沙箱若无法创建 Core 目录的 `platforms.lock` 或启动 Xtensa�
 
 2026-12-02 定向实测发现 esptool 5.1.0 的动态进度在本机倒序绘制。负责人对照普通 Python 进度条、esptool 原生进度条及临时取消光标上移后的显示，定位到 `D:\DevTools\PlatformIO\packages\tool-esptoolpy\esptool\logger.py` 的 `else f"{self.ansi_line_up_pos1}"`。负责人将这一处分支改为 `else ""`，同目录保留原文件 `logger.py.planthub-progress.original`。模拟进度恢复单行刷新，实际 `verify-flash` 校验通过。需要撤销时，由负责人用同目录备份恢复原文件。
 
-本轮曾在 PowerShell 重定向输出时因 GBK 无法编码进度字符中断烧录。恢复普通交互终端后重新烧录，独立 `verify-flash` 返回 `digest matched`。烧录结果以退出状态和独立校验为准。长期的进度与输出编码兼容列入 [V02-C](ROADMAP.md#v020-后续阶段)。
+V02-A 曾在 PowerShell 重定向时因 GBK 无法编码进度字符中断烧录。恢复交互终端后重新烧录，独立 `verify-flash` 返回 `digest matched`。V02-C1 维护入口在项目内处理进度和 UTF-8 输出。烧录结果以退出状态和独立校验为准。
 
 ```powershell
 $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
@@ -50,6 +50,7 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 - `planthub_rev_b` 是统一设备固件，链接 Core、Application、传感器、FreeRTOS 泵控、NVS、LittleFS、时钟、Wi-Fi、设备 Web 与本地串口维护。构建工具提供 Flash 和静态 RAM 数据，动态内存、栈余量和 PSRAM 使用以实物测量为准。
 - `native` 编译正式 `src/core/`、`src/application/`、可移植存储和网络时钟逻辑，运行 `test/native/` 下的 Unity 测试。`test_application/` 以模拟时钟、设备和存储验证两盆植物闭环及安全门控。`test_storage/` 注入持久化各阶段的结果，验证正式恢复决策。`test_network/` 验证连接退避、UTC 信任、历史确认和离线灌溉门控。真实 Wi-Fi、SNTP、NVS、LittleFS 和 FreeRTOS 的运行行为仍需上板验证。
 - 两个环境都通过编译期断言核验 C++17。固件使用 `-std=gnu++17`，以支持 ESP-IDF 头文件的 `typeof` 和 FreeRTOS 的可变参数宏扩展。Native 使用 `-std=c++17` 验证可移植源码。固件构建须检查 APP 限额、Flash/RAM 和警告，使用框架分区工具核对 [分区文件](../partitions.csv) 及生成的表。主机测试须检查编译器、测试计数及实际编译的源码。
+- 专用 Python 可执行 `-m unittest discover -s test/maintenance -v`，使用临时文件和模拟串口验证备份、进度输出及 USB 空白设备保护。备份测试调用 PowerShell 7。
 - 工具链迁移验收先执行 `& $plantHubPio run -e planthub_rev_b -e native -t clean` 清理两项构建产物，再运行上面的构建和测试，核对实际编译命令。保留 `.pio/libdeps/` 中的项目库缓存。
 - 硬件候选配置及实物验收范围见 [Rev B 硬件基线](../hardware/rev-b/README.md)。烧录和实物试验按其中的授权约束执行。
 
@@ -71,13 +72,44 @@ LittleFS 首次操作逐段确认历史分区完全为擦除态，再将 `pendin
 
 ### 读取、烧录与备份维护
 
-从仓库根目录用 PlatformIO 专用 Python 执行 `tools/PlantHub-Esptool.py`，其余参数沿用 esptool 命令。交互终端在同一行更新进度，重定向时自动使用低频静态进度。如果终端同一行刷新仍不稳定，在 esptool 参数前加 `--static-progress`。维护入口已核对本机 esptool 5.1.0，操作结果以命令退出状态和摘要校验为准。
+从仓库根目录用 PlatformIO 专用 Python 执行 `tools/PlantHub-Esptool.py`，其余参数沿用 esptool 5.1.0。交互终端通过回车在当前行更新，重定向时按 10% 记录静态进度。可在 esptool 参数前加 `--static-progress`。标准输出和错误输出使用 UTF-8，退出码及错误信息由 esptool 保留。入口自行接管进度，无需修改 SDK 的 `logger.py`。写入或读出后可用同一入口的 `verify-flash` 独立核对 Flash 摘要。
 
 本地归档按用途存放。设备备份放在 `backups/设备备份/<主控编号>/`，01 号主控的完整 Flash 归档位于 `v0.1.0-20261202/`。固件归档位于 `backups/固件归档/<版本>/`。实物验收归档包括 `v0.1.0/`、`v0.2.0-dev.1/` 和 `v0.2.0-dev.2/`。故障诊断归档位于 `backups/故障诊断/`。主要归档附本地 `备份说明.txt`，固件归档另有 `SHA256SUMS.txt`。dev.2 沿用实测原始产物和原校验清单，归档说明保留构建时记录，最新状态以[实物验收记录](../hardware/rev-b/README.md#v02-b-定向实物验收)为准。
 
-负责人提供的设备备份整理清单还列出 `20261201-基础联调通过/` 和 `20261201-正式实物验收前/`。本次收口未能在当前工作区核对这两处历史目录。
+负责人提供的整理清单还列出 `20261201-基础联调通过/` 和 `20261201-正式实物验收前/`。V02-C1 只读盘点当前工作区的 `backups/`，未找到这两个目录，历史归档状态仍未核实。
 
-现有 `tools/Save-PlantHubBackup.ps1` 仍按原路径 `backups/<主控编号>/` 和名称 `日期时间_阶段_当前固件短哈希_备份类型.bin` 输出。先在唯一临时路径完成读取并核对目标长度，再向工具指定主控编号、阶段、当前固件短哈希及备份类型（`full-flash`、`app0`、`app1`、`coredump`）。脚本校验临时副本和最终文件，成功后移除源文件，重名时保留已有文件和源文件。新目录与命名自动化列入 [V02-C](ROADMAP.md#v020-后续阶段)。本地设备镜像、配置和诊断归档留在 Git 忽略目录，整理现有归档须经负责人授权。
+先在工作区临时位置完成已获授权的读取及独立摘要核验。用 PowerShell 7 调用现有归档入口，传入现场核对的设备编号、软件版本和备份类型。
+
+```powershell
+.\tools\Save-PlantHubBackup.ps1 -SourceFile '.pio\待归档.bin' -DeviceNumber 1 -Version 0.2.0-dev.2 -BackupType full-flash
+```
+
+完整 Flash 和 APP 分区写入 `backups/设备备份/01号主控/v版本-YYYYMMDD/`，转储用 `-BackupType coredump -FaultName <故障名称>` 写入 `backups/故障诊断/YYYYMMDD-故障名称/`。文件名按类型给出，重复归档顺延 `-02`、`-03`。可传 `-ExpectedSha256`、`-RunningPartition` 和 `-SourceCommit`，未提供的运行分区和源码字段标记为未知。脚本按 Rev B 大小校验源文件，在目标目录同级写入临时副本、复核 SHA-256 并生成中文说明及校验清单，再发布新目录。源文件始终保留，失败可检查临时现场。旧位置的归档继续原位查阅。设备备份、故障诊断和个人数据保留在 Git 忽略目录。
+
+### 发布构建与候选安装包
+
+按[工具安装权限](#工具安装权限)预检后，从仓库根目录执行以下命令。打包版本须与候选应用描述符中的版本一致。
+
+```powershell
+$plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
+$plantHubPython = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\python.exe'
+& $plantHubPio run --disable-auto-clean -e planthub_rev_b
+if ($LASTEXITCODE -ne 0) { throw 'Rev B 构建失败' }
+& $plantHubPio run --disable-auto-clean -e planthub_rev_b -t release_layout
+if ($LASTEXITCODE -ne 0) { throw '烧录布局导出失败' }
+& $plantHubPython .\tools\PlantHub-Release.py --version 0.2.0-dev.3
+```
+
+`release_layout` 从实际 PlatformIO 烧录配置导出镜像路径、地址和摘要。`--check-build` 仅做离线核验。打包分别在 `backups/固件归档/v版本/` 和 `release/v版本/` 生成固件档案及两个 ZIP，同版本重复生成使用顺序后缀。先核对 ZIP 的外层 `SHA256SUMS.txt`，再解包。两包应用 BIN 逐字节相同，版本和 ELF 指纹须匹配正式构建。正式 `0.2.0` 使用批准后的独立构建及归档。
+
+| Rev B 首次安装写入项 | 起始地址 | 上界（不含） |
+| --- | ---: | ---: |
+| ESP32-S3 Bootloader | `0x000000` | `0x008000` |
+| 分区表 | `0x008000` | `0x009000` |
+| 初始 OTA 数据 `boot_app0.bin` | `0x00E000` | `0x010000` |
+| 应用 APP0 | `0x010000` | `0x410000` |
+
+USB 包面向 ESP32-S3-DevKitC-1-N16R8 空白主控。解包后用专用 Python 运行 `plant_hub_install.py --check` 离线检查，获准实物操作时再明确选定本地 `--port COM编号`。核对开发板标签并断开水泵动力和驱动输入。入口在同一串口会话检查芯片、16 MiB Flash 和全片擦除状态，确认后只写表中四项，独立校验成功才重启。若读取失败、Flash 非空或安装中断，保留现场走另行授权的救援流程。首次启动按[首次存储初始化](#首次存储初始化与-h1-诊断)完成 NVS 授权、重启、LittleFS 初始化及配网。已使用的设备采用 OTA 升级包。
 
 ### HW04 转储只读取证
 
@@ -157,6 +189,22 @@ H2-25 已完成基础带动力台架联调，M3-C3 已完成无动力定向验�
 01 号主控已通过 `dev.1 APP0 → dev.2 APP1 → dev.1 APP0 → dev.2 APP1` 网页 OTA。主动降级时尚未保存非每日规则，配置仍为 PHCF v1。故障自动回滚、PHCF v2 下异常恢复及 USB 救援保留至 V02-C 实测。实测使用原归档 BIN。见[实物验收记录](../hardware/rev-b/README.md#v02-b-定向实物验收)。
 
 保存任一非每日规则后，选中的配置成为 PHCF v2，`0.2.0-dev.1` 会因格式不兼容拒绝灌溉。退回旧版前，在新版中暂停自动灌溉，移除所有非每日规则或经确认改为每日，保存后重新核对规则再降级。此时选中的配置恢复 PHCF v1，其他业务数据继续使用原格式。应用分区回退本身不会切换 NVS 配置；已有 v2 时若意外启动旧应用，应恢复可读 v2 的固件并保留原存储，等待进一步处置。
+
+### V02-C1 OTA 恢复核查与实物计划
+
+软件侧核查了上传前缀、完整长度和 SDK 镜像验证。接收中断会中止备用槽写入，只有完整校验后才更新 `otadata`。启动进入 `PENDING_VERIFY` 时保持维护互锁，应用在泵已关闭、暂停可靠保存、业务就绪且历史卷挂载后确认新槽。启动检查超时且有可回滚槽时由应用请求回滚。确认之前复位的自动回滚由支持此功能的 Bootloader 处理。APP0 和 APP1 分别位于 `0x10000`、`0x410000`，`otadata` 的两扇区保存启动序号与状态。回退应用槽保留 NVS 所选快照和 LittleFS。见[ESP-IDF 5.5.2 OTA 状态与回滚](https://docs.espressif.com/projects/esp-idf/en/v5.5.2/esp32s3/api-reference/system/ota.html#app-rollback)。
+
+候选包的 Bootloader 为 20,224 B，SHA-256 为 `d4de4a82b5bb75231586e500ab80a1037303117de73babc8bf62276ef307b6da`。按 PlatformIO 的镜像参数从 SDK `bootloader_qio_80m.elf` 离线转换得到同一 BIN。SDK 构建配置启用 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`，该 ELF 反汇编的启动选择函数包含等待确认状态转为终止、初次启动状态转为等待确认的写入路径。只读比对 01 号主控已知归档时，开头同长度的 Bootloader 字节与候选 BIN 一致。本轮证据覆盖候选及历史归档，现机 Bootloader 与实物回退结果待授权核验。
+
+| 验收目标 | 设备与现场条件 | 通过条件 |
+| --- | --- | --- |
+| 首次安装 | 空白或负责人确认为可用于初始化的备用 Rev B，仅 USB 供电并断开泵动力及驱动输入 | 尺寸、芯片、全片空白检查和四项独立校验通过。确认 APP0、授权初始化和首次配网。 |
+| 正常升级和 PHCF v2 接续 | 01 号主控可执行，经批准并先确认备份可恢复，暂停自动并断开泵动力 | 从 dev.2 OTA 到 dev.3，核对新槽、完整指纹、既有非每日规则、Wi-Fi、额度和历史。 |
+| 非法或中断上传 | 优先用已备份的备用主控，先验证存在可用版本并断开泵动力及驱动输入 | 非法 BIN 和受控中断均无启动槽切换，重启仍使用原应用，数据可读。 |
+| 自动回滚 | 只用已备份的备用主控，断开泵动力及驱动输入，保留已确认的回退槽 | 分别观察启动未确认即复位及启动检查失败。串口和网页核对回退槽、版本、指纹、暂停及数据。 |
+| PHCF v2 异常恢复与 USB 救援 | 在已备份的备用主控验证，断开泵动力及驱动输入 | 旧版拒读 v2 后，按实际槽恢复可读 v2 的应用并核对配置。必要时经单独授权修复 `otadata`。核对 NVS 和 LittleFS 的原数据可读。 |
+
+需要故障注入时另行构建，仅用于授权的备用机测试。独立命名，记录源码、启动目标及 SHA-256，和正常候选分开保管。01 号主控本轮未连接。故障恢复的实际结论以后续实物记录为准。
 
 ## Windows 模拟器
 

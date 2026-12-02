@@ -636,9 +636,18 @@ function automaticInformation(zone, sample, runtime, irrigation) {
     · ${configured.windowEnabled ? `允许 ${minuteToText(configured.startMinute)} 至 ${minuteToText(configured.endMinute)}` : '全天允许'}</p>` : '';
   const state = `<p class="description"><strong>${automaticStateText(runtime, irrigation)}</strong></p>`;
   if (zone.autoMode === 'scheduled') {
-    const slots = (rule.schedule ?? []).map(entry => `<li>${escape(scheduleText(entry))}</li>`).join('');
+    const slots = [], expired = [];
+    const onceLabels = { active: '处理中', queued: '等待执行', time_unknown: '等待可信时间' };
+    for (const entry of rule.schedule ?? []) {
+      const once = entry.repeat === 'once' ? runtime?.onceStates?.[entry.minuteOfDay] ?? 'time_unknown' : 'scheduled';
+      const text = escape(scheduleText(entry));
+      if (once === 'expired') expired.push(`<li>${text}</li>`);
+      else slots.push(`<li>${text}${onceLabels[once] ? ' · ' + onceLabels[once] : ''}</li>`);
+    }
     const next = nextPlanText(runtime);
-    return `${slots ? `<ul class="schedule-list">${slots}</ul>` : '<p class="description">尚未设置定时时刻</p>'}
+    return `${slots.length ? `<ul class="schedule-list">${slots.join('')}</ul>` :
+      expired.length ? '' : '<p class="description">尚未设置定时时刻</p>'}
+      ${expired.length ? `<p class="description">已过期的单次计划</p><ul class="schedule-list expired-schedules">${expired.join('')}</ul>` : ''}
       ${timeZone}${state}${next ? `<p class="description">下一计划 <strong>${next}</strong><br>实际执行取决于届时的设备状态、额度和保护条件。</p>` :
         (runtime?.state === 'schedule' ? '<p class="description">暂无未来计划</p>' : '')}`;
   }

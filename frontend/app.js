@@ -250,6 +250,12 @@ function updateHomeAutomation() {
     summary.textContent = `${next.name} · ${rule ? scheduleText(rule) + ' · ' : ''}下一计划 ${nextPlanText(runtime, !rule)}。以届时额度及设备状态为准。`;
     return;
   }
+  const currentOnce = homeAutomation.find(zone =>
+    Object.values(zone.autoRuntime?.onceStates ?? {}).some(state => state === 'active' || state === 'queued'));
+  if (currentOnce) {
+    summary.textContent = `${currentOnce.name} · ${automaticStateText(currentOnce.autoRuntime, irrigation)}`;
+    return;
+  }
   if (irrigation.automaticPaused || irrigation.fault !== 'none') return;
   const smart = homeAutomation.find(zone => zone.autoMode === 'smart');
   if (smart) summary.textContent = `${smart.name} · ${automaticStateText(smart.autoRuntime, irrigation)}`;

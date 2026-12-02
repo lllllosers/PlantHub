@@ -5,6 +5,7 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 namespace planthub::web {
 namespace {
@@ -525,6 +526,27 @@ std::string renderZone(const SystemConfig& config, const IrrigationZone& zone,
             {"minuteOfDay", number(planned->dose->minuteOfDay)},
             {"withinWindow", boolean(window.allows(planned->dose->minuteOfDay))}
         }) : "null");
+        std::string onceStates = "{";
+        if (zone.rule.mode == AutoMode::Scheduled) {
+            const auto local = now.utc ? localTime(*now.utc, config.utcOffsetMinutes) : std::nullopt;
+            const auto active = engine ? engine->displayPlan() : std::nullopt;
+            for (const auto& entry : zone.rule.schedule) {
+                if (entry.repeat != ScheduleRepeat::Once) continue;
+                std::string_view state = "time_unknown";
+                if (active && active->request.source == IrrigationSource::Scheduled &&
+                    active->request.dose.zoneId == zone.id && active->request.trigger &&
+                    active->request.trigger->day == entry.startDay && active->request.trigger->minute == entry.minuteOfDay) {
+                    state = "active";
+                } else if (engine && engine->hasQueuedSchedule(zone.id, entry.startDay, entry.minuteOfDay, now)) {
+                    state = "queued";
+                } else if (local) {
+                    state = std::tie(local->day, local->minute) > std::tie(entry.startDay, entry.minuteOfDay)
+                        ? "expired" : "scheduled";
+                }
+                appendMember(onceStates, number(entry.minuteOfDay), quote(state));
+            }
+        }
+        appendMember(automatic, "onceStates", onceStates + '}');
         appendMember(automatic, "sampleIntervalMs", number(config.sampleIntervalMs));
         appendMember(automatic, "utcOffsetMinutes", number(config.utcOffsetMinutes));
         appendMember(automatic, "windowEnabled", boolean(window.enabled));

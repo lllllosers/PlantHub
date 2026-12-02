@@ -365,7 +365,19 @@ void test_second_scheduled_zone_runs_after_a_sixty_second_delivery() {
         zone.rule.singleLimitMl = 100;
         zone.rule.schedule = {{301, 100}};
     }
+    const auto today = static_cast<std::int32_t>(localTime(*device.clock.now().utc, config.utcOffsetMinutes)->day);
+    config.zones[1].rule.schedule[0] = {301, 100, ScheduleRepeat::Once, today};
     device.configure(config);
+    const web::ApiContext context{device.app, device.clock, device.app.capabilities(),
+        {true}, {"device", "sntp"}, {}};
+    const web::Request request{"GET", "/api/v1/zones?view=automation", ""};
+    const auto onceState = [&](std::string_view state) {
+        const auto response = web::handleApi(request, context);
+        TEST_ASSERT_EQUAL(200, response.status);
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, response.body.find(std::string("\"onceStates\":{\"301\":\"") +
+                                                                     std::string(state) + "\"}"));
+    };
+    onceState("scheduled");
     device.advance(59'000);
     device.advance(2'000, 3);
     TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
@@ -376,6 +388,7 @@ void test_second_scheduled_zone_runs_after_a_sixty_second_delivery() {
     const auto queued = device.app.automaticView(config.zones[1], device.clock.now());
     TEST_ASSERT_TRUE(queued.candidate);
     TEST_ASSERT_TRUE(queued.state == AutomaticState::Busy);
+    onceState("queued");
     TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
     const auto deadline = device.pump.permits.front().plannedStopMs;
     device.pump.measured(deadline);
@@ -390,11 +403,15 @@ void test_second_scheduled_zone_runs_after_a_sixty_second_delivery() {
     TEST_ASSERT_TRUE(device.history.irrigation.front().result == IrrigationResult::Completed);
     TEST_ASSERT_EQUAL_UINT32(2, device.pump.permits.size());
     TEST_ASSERT_EQUAL_UINT32(2, device.pump.permits.back().plan.request.dose.zoneId);
+    onceState("active");
     device.finishPlanned();
     device.advance(30'000, 4);
     TEST_ASSERT_EQUAL_UINT32(2, device.pump.permits.size());
     TEST_ASSERT_EQUAL_UINT32(2, device.history.irrigation.size());
     TEST_ASSERT_TRUE(device.history.irrigation.back().result == IrrigationResult::Completed);
+    onceState("expired");
+    device.clock.trusted = false;
+    onceState("time_unknown");
     TEST_ASSERT_EQUAL_UINT32(0, *device.engine().remaining(1, 100));
     TEST_ASSERT_EQUAL_UINT32(0, *device.engine().remaining(2, 100));
 }

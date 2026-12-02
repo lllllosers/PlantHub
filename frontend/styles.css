@@ -168,6 +168,7 @@ dialog::backdrop { background: #172b2266; }
 .schedule-list { list-style: none; margin: 5px 0; padding: 0; font-size: .86rem; }
 .schedule-list li, .rule-facts span { white-space: nowrap; }
 .schedule-list li { background: var(--tint); border-radius: 7px; padding: 3px 8px; }
+.expired-schedules li { background: #eef1ed; color: var(--muted); }
 .member { flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .member span { flex: 1 1 105px; }
 .chooser { align-items: end; }

@@ -139,6 +139,16 @@ bool Irrigation::scheduledTriggerCurrent(const Trigger& trigger, const LocalTime
            trigger.observedAtMs <= atMs && atMs - trigger.observedAtMs < scheduledWaitMs;
 }
 
+bool Irrigation::hasQueuedSchedule(EntityId zoneId, LocalDay day, std::uint16_t minute, ClockSample sampled) const {
+    if (!dateReady() || !previousClock_ || !consistentClockSamples(*previousClock_, sampled)) return false;
+    const auto time = localTime(*sampled.utc, offsetMinutes_);
+    return time && std::any_of(candidates_.begin(), candidates_.end(), [&](const auto& request) {
+        return request.source == IrrigationSource::Scheduled && request.dose.zoneId == zoneId &&
+               request.trigger && request.trigger->day == day && request.trigger->minute == minute &&
+               scheduledTriggerCurrent(*request.trigger, *time, sampled.monotonicMs);
+    });
+}
+
 void Irrigation::observeSchedule(const SystemConfig& config, bool continuous, bool enteredNextMinute) {
     const auto minute = local_->minute;
     const auto expired = [this](const auto& request) {

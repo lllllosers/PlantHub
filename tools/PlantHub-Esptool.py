@@ -39,7 +39,7 @@ class ProgressLogger(EsptoolLogger):
             print(message, flush=True)
             return
 
-        width = shutil.get_terminal_size().columns - 1
+        width = max(1, shutil.get_terminal_size().columns - 1)
         if width < len(message):
             message = f"{percent}%"
         print("\r" + message.ljust(min(self.line_width, width)), end="", flush=True)
@@ -48,7 +48,14 @@ class ProgressLogger(EsptoolLogger):
             self.finish_line()
 
 
+def configure_output():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 if __name__ == "__main__":
+    configure_output()
     force_static = sys.argv[1:2] == ["--static-progress"]
     if force_static:
         del sys.argv[1]

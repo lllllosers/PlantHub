@@ -14,8 +14,7 @@ export function scheduleText(entry) {
   if (entry.repeat === 'weekly') repeat = '每周' + weekdayNames.filter((_, i) => entry.weekdays & (1 << i)).join('、');
   if (entry.repeat === 'interval') repeat = `每隔${entry.intervalDays}天`;
   if (entry.repeat === 'once') {
-    const [, month, day] = (entry.startDate ?? '').split('-');
-    repeat = `仅${Number(month)}月${Number(day)}日`;
+    repeat = `仅 ${entry.startDate ?? '—'} `;
   }
   return `${repeat}${minuteToText(entry.minuteOfDay)} · ${entry.targetVolumeMl ?? '—'} mL`;
 }
