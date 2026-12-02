@@ -30,6 +30,8 @@
 | M5-A 独立发布审查 | **M5-A — ACCEPTED / READY FOR RELEASE**。ChatGPT 复核最终收口报告和 GitHub 源码差异，确认可沿用原验收应用固件。 |
 | M5-B `v0.1.0` | 版本收口交付两盆植物有人值守原型。正式 Tag 为 `v0.1.0`，发布形式为 GitHub Pre-release。发布状态、原验收应用固件及校验清单以 [GitHub Release](https://github.com/lllllosers/PlantHub/releases/tag/v0.1.0) 为准。 |
 | M5-C 有人值守运行 | 验证 GitHub 发布及附件后进入有人值守使用。运行经验供后续版本评估，发布后先等待独立发布复核。 |
+| V02-P 开发环境恢复 | **BASELINE READY / CLOSED**。在正式基线 `c812e9e` 完成离线 Rev B 完整编译链接、分区与应用镜像核验及 Native 142/142。离线构建见[开发指南](DEVELOPMENT.md#构建与验证)。 |
+| V02-R1 定时灌溉排队 | **READY FOR REVIEW**。已复现并修复跨分钟丢失。Native 146/146、联网 Rev B 构建及分区校验通过，实物接续待验。 |
 | M6 阳台及多盆 | 验证 10～15 米部署，扩展至 7～12 盆，核验信号、供水通道、水力条件及硬件保护。长距离模拟信号和 I2C 部署先实测。 |
 | M7 正式家庭使用 | 完善防护、长期运行、维护及升级。通过稳定性和无人值守安全验收后再评估 `v1.0.0`。 |
 

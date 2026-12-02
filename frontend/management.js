@@ -599,8 +599,7 @@ function automaticInformation(zone, sample, runtime, irrigation) {
   const configured = zone.autoRuntime;
   const timeZone = configured ? `<p class="description">固定时区 UTC${configured.utcOffsetMinutes < 0 ? '−' : '+'}${minuteToText(Math.abs(configured.utcOffsetMinutes))}
     · ${configured.windowEnabled ? `允许 ${minuteToText(configured.startMinute)} 至 ${minuteToText(configured.endMinute)}` : '全天允许'}</p>` : '';
-  const state = `<p class="description"><strong>${automaticStateText(runtime, irrigation)}</strong>${
-    runtime?.candidate && runtime.state === 'busy' ? ' · 已满足触发条件' : ''}</p>`;
+  const state = `<p class="description"><strong>${automaticStateText(runtime, irrigation)}</strong></p>`;
   if (zone.autoMode === 'scheduled') {
     const slots = (rule.schedule ?? []).map(entry => `<li>${minuteToText(entry.minuteOfDay)} <span>${quantity(entry.targetVolumeMl, ' mL')}</span></li>`).join('');
     const next = runtime?.nextMinuteOfDay;

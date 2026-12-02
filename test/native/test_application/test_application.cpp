@@ -223,6 +223,51 @@ void test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone()
     TEST_ASSERT_EQUAL_UINT32(2, device.history.irrigation.size());
 }
 
+void test_second_scheduled_zone_runs_after_a_sixty_second_delivery() {
+    Rig device;
+    auto config = twoPlants();
+    config.pumps[0].flowMlPerMin = 100.0f;
+    config.pumps[0].maxDurationMs = 75'000;
+    config.pumps[1].flowMlPerMin = 3'409.0f;
+    for (auto& zone : config.zones) {
+        zone.rule.mode = AutoMode::Scheduled;
+        zone.rule.singleLimitMl = 100;
+        zone.rule.schedule = {{301, 100}};
+    }
+    device.configure(config);
+    device.advance(59'000);
+    device.advance(2'000, 3);
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.front().plan.request.dose.zoneId);
+    TEST_ASSERT_EQUAL_UINT32(60'000, device.pump.permits.front().plan.plannedMs);
+    TEST_ASSERT_TRUE(device.pump.activate(device.clock.now()));
+    device.advance(59'000, 2);
+    const auto queued = device.app.automaticView(config.zones[1], device.clock.now());
+    TEST_ASSERT_TRUE(queued.candidate);
+    TEST_ASSERT_TRUE(queued.state == AutomaticState::Busy);
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    const auto deadline = device.pump.permits.front().plannedStopMs;
+    device.pump.measured(deadline);
+    device.clock.ms = deadline;
+    device.runtime.automatic = false;
+    device.tick(3);
+    TEST_ASSERT_EQUAL_UINT32(1, device.pump.permits.size());
+    TEST_ASSERT_TRUE(device.history.irrigation.empty());
+    device.runtime.automatic = true;
+    device.tick(5);
+    TEST_ASSERT_EQUAL_UINT32(1, device.history.irrigation.size());
+    TEST_ASSERT_TRUE(device.history.irrigation.front().result == IrrigationResult::Completed);
+    TEST_ASSERT_EQUAL_UINT32(2, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT32(2, device.pump.permits.back().plan.request.dose.zoneId);
+    device.finishPlanned();
+    device.advance(30'000, 4);
+    TEST_ASSERT_EQUAL_UINT32(2, device.pump.permits.size());
+    TEST_ASSERT_EQUAL_UINT32(2, device.history.irrigation.size());
+    TEST_ASSERT_TRUE(device.history.irrigation.back().result == IrrigationResult::Completed);
+    TEST_ASSERT_EQUAL_UINT32(0, *device.engine().remaining(1, 100));
+    TEST_ASSERT_EQUAL_UINT32(0, *device.engine().remaining(2, 100));
+}
+
 void test_automation_api_reports_time_from_device_clock_and_previous_collection() {
     Rig device;
     auto config = twoPlants();
@@ -1159,6 +1204,7 @@ int main() {
     RUN_TEST(test_device_boot_pause_blocks_saved_automatic_rules_but_allows_web_manual_delivery);
     RUN_TEST(test_device_web_separates_ap_from_station_and_requires_same_origin_writes);
     RUN_TEST(test_schedule_is_independent_of_collection_and_resolves_conflicts_by_zone);
+    RUN_TEST(test_second_scheduled_zone_runs_after_a_sixty_second_delivery);
     RUN_TEST(test_automation_api_reports_time_from_device_clock_and_previous_collection);
     RUN_TEST(test_smart_rejects_cached_and_failed_samples_and_restarts_after_config_change);
     RUN_TEST(test_auto_window_leaves_monitoring_history_and_manual_independent);

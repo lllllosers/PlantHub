@@ -207,7 +207,7 @@ void test_eight_group_receipts_and_retention_preserve_order_and_time_precision()
     const auto& state = snapshot.critical;
     TEST_ASSERT_EQUAL_UINT(8, state.manualReceipts.size());
     TEST_ASSERT_EQUAL_UINT(8, snapshot.receiptRetention.size());
-    TEST_ASSERT_EQUAL_UINT64(0, state.pending->request.trigger->sampleMs);
+    TEST_ASSERT_EQUAL_UINT64(0, state.pending->request.trigger->observedAtMs);
     TEST_ASSERT_EQUAL_INT64(20001, state.pending->request.trigger->day);
     TEST_ASSERT_EQUAL_UINT(421, state.pending->request.trigger->minute);
     for (std::size_t i = 0; i < state.manualReceipts.size(); ++i) {

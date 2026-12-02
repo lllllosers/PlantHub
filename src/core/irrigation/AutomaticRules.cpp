@@ -3,12 +3,14 @@
 
 #include <cmath>
 #include <iterator>
+#include <tuple>
 
 namespace planthub::core {
 namespace {
 
 constexpr int minutesPerDay = 1'440;
 constexpr int secondsPerDay = 86'400;
+constexpr MonotonicMs scheduledWaitMs = 5 * 60'000;
 
 }  // namespace
 
@@ -64,7 +66,7 @@ void Irrigation::observeTime(const SystemConfig& config, ClockSample sample) {
     if (!available() || !local_) {
         previousClock_.reset();
         continuityAnchor_.reset();
-        clearAutomatic();
+        resetAutomatic();
         return;
     }
     const auto& window = config.autoIrrigationWindow;
@@ -80,7 +82,7 @@ void Irrigation::observeTime(const SystemConfig& config, ClockSample sample) {
     const bool continuous = followsPrevious && continuityAnchor_ && consistentClockSamples(*continuityAnchor_, sample);
     if (!continuous) {
         continuityAnchor_ = sample;
-        clearAutomatic();
+        resetAutomatic();
     }
 
     const bool enteredNextMinute = continuous && now_ > previousClock_->monotonicMs &&
@@ -100,15 +102,15 @@ void Irrigation::observeTime(const SystemConfig& config, ClockSample sample) {
         }
         const auto pinned = *localTime(*sample.utc, date.offsetMinutes);
         if (local_->day < date.day || pinned.day < date.day) {
-            clearAutomatic();
+            resetAutomatic();
             // 可信时间须重新建立，回拨期间的观察不能用于批准日期推进。
             continuityAnchor_ = sample;
             return;
         }
         if (local_->day > date.day) {
+            resetAutomatic();
             if (pinned.day <= date.day || phase_ != Phase::Idle || dirty_ || inFlight_ ||
                 now_ - continuityAnchor_->monotonicMs < clockConfirmationMs) {
-                clearAutomatic();
                 return;
             }
             // 旧账已经可靠结算，原时区和现时区均进入后续自然日。
@@ -133,14 +135,21 @@ void Irrigation::observeTime(const SystemConfig& config, ClockSample sample) {
     observeSchedule(config, continuous, enteredNextMinute);
 }
 
+bool Irrigation::scheduledTriggerCurrent(const Trigger& trigger, const LocalTime& local, MonotonicMs atMs) const {
+    return !state_.date->schedulesSuspended && trigger.day == local.day && trigger.minute <= local.minute &&
+           trigger.observedAtMs <= atMs && atMs - trigger.observedAtMs < scheduledWaitMs;
+}
+
 void Irrigation::observeSchedule(const SystemConfig& config, bool continuous, bool enteredNextMinute) {
     const auto minute = local_->minute;
-    if (scheduleWindow_ && (scheduleWindow_->day != local_->day || scheduleWindow_->minute != minute)) {
-        scheduleWindow_.reset();
-        candidates_.erase(std::remove_if(candidates_.begin(), candidates_.end(), [](const auto& request) {
-            return request.source == IrrigationSource::Scheduled;
-        }), candidates_.end());
+    const auto expired = [this](const auto& request) {
+        return request.source == IrrigationSource::Scheduled &&
+               !scheduledTriggerCurrent(*request.trigger, *local_, now_);
+    };
+    if ((phase_ == Phase::Preparing || phase_ == Phase::AwaitingStart) && expired(state_.pending->request)) {
+        requestStop(StopReason::Interrupted);
     }
+    candidates_.erase(std::remove_if(candidates_.begin(), candidates_.end(), expired), candidates_.end());
     auto& date = *state_.date;
     if (date.schedulesSuspended || (date.consumedThroughMinute && minute <= *date.consumedThroughMinute)) {
         return;
@@ -172,15 +181,12 @@ void Irrigation::observeSchedule(const SystemConfig& config, bool continuous, bo
             if (canQueue && entry->targetVolumeMl &&
                 checkZoneReadiness(config, channels_, zone.id, IrrigationSource::Scheduled) == ZoneReadiness::Ready) {
                 addCandidate({0, IrrigationSource::Scheduled, {zone.id, *entry->targetVolumeMl},
-                              Trigger{local_->day, minute, 0}});
+                              Trigger{local_->day, minute, now_}});
             }
         }
     }
     if (consumed) {
         date.consumedThroughMinute = minute;
-        if (canQueue) {
-            scheduleWindow_ = Trigger{local_->day, minute, 0};
-        }
         dirty_ = true;
     }
 }
@@ -227,12 +233,14 @@ AutomaticView Irrigation::automaticView(const SystemConfig& config, const Irriga
     if (!window.allows(local->minute)) return {View::OutsideWindow, {}};
     const bool busy = phase_ != Phase::Idle || group_ || !stateReliable();
     const auto candidate = std::find_if(candidates_.begin(), candidates_.end(), [&](const auto& request) {
-        return request.source == source && request.dose.zoneId == zone.id;
+        return request.source == source && request.dose.zoneId == zone.id &&
+               (source != IrrigationSource::Scheduled || scheduledTriggerCurrent(*request.trigger, *local,
+                                                                                 sampled.monotonicMs));
     });
     const auto remainingQuota = remaining(zone.id, *zone.rule.dailyLimitMl);
     if (source == IrrigationSource::Scheduled) {
         if (state_.date->schedulesSuspended) return {View::DateProtected, {}};
-        if (candidate != candidates_.end() && candidate->trigger->minute == local->minute)
+        if (candidate != candidates_.end())
             return {busy ? View::Busy : View::Queued, {}, true};
         if (busy) return {View::Busy, {}};
         if (remainingQuota == 0) return {View::Quota, {}};
@@ -263,7 +271,7 @@ AutomaticView Irrigation::automaticView(const SystemConfig& config, const Irriga
     if (!valid) return {busy ? View::Busy : View::WaitingSample, {}};
     if (*soil->moisturePercent >= *zone.rule.lowMoisturePercent) return {busy ? View::Busy : View::Wet, 0};
     if (!evidence->latestLow) return {busy ? View::Busy : View::WaitingSample, {}};
-    const bool queued = candidate != candidates_.end() && candidate->trigger->sampleMs == reading->sampledAtMs;
+    const bool queued = candidate != candidates_.end() && candidate->trigger->observedAtMs == reading->sampledAtMs;
     if (queued) return {busy ? View::Busy : View::Queued, zone.rule.consecutiveLowReadings, true};
     if (evidence->consecutive == 0) return {busy ? View::Busy : View::WaitingSample, {}};
     return {busy ? View::Busy : View::Counting, evidence->consecutive};
@@ -349,7 +357,6 @@ void Irrigation::resetAutomatic() {
 }
 
 void Irrigation::clearAutomatic() {
-    scheduleWindow_.reset();
     automaticAfterMs_ = now_;
     soil_.clear();
     candidates_.clear();
@@ -369,15 +376,19 @@ void Irrigation::cancelCandidate(EntityId zoneId, IrrigationSource source) {
 }
 
 void Irrigation::addCandidate(IrrigationRequest request) {
-    const auto earlier = std::lower_bound(candidates_.begin(), candidates_.end(), request.dose.zoneId,
-                                          [](const auto& item, EntityId id) { return item.dose.zoneId < id; });
-    if (earlier != candidates_.end() && earlier->dose.zoneId == request.dose.zoneId) {
-        *earlier = request;
-    } else if (candidates_.size() < CriticalState::maxTrackedZones || earlier != candidates_.end()) {
-        candidates_.insert(earlier, request);
-        if (candidates_.size() > CriticalState::maxTrackedZones) {
-            candidates_.pop_back();
-        }
+    const auto order = [](const auto& item) {
+        return std::tuple{item.source != IrrigationSource::Scheduled,
+                          item.trigger->minute, item.dose.zoneId};
+    };
+    const auto position = std::lower_bound(candidates_.begin(), candidates_.end(), request,
+                                            [&](const auto& a, const auto& b) { return order(a) < order(b); });
+    if (position != candidates_.end() && order(*position) == order(request)) {
+        if (request.source == IrrigationSource::Smart) *position = request;
+        return;
+    }
+    if (candidates_.size() < CriticalState::maxTrackedZones || position != candidates_.end()) {
+        candidates_.insert(position, request);
+        if (candidates_.size() > CriticalState::maxTrackedZones) candidates_.pop_back();
     }
 }
 

@@ -27,7 +27,7 @@ bool sameRequest(const IrrigationRequest& a, const IrrigationRequest& b) {
         return false;
     }
     return !a.trigger || (a.trigger->day == b.trigger->day && a.trigger->minute == b.trigger->minute &&
-                          a.trigger->sampleMs == b.trigger->sampleMs);
+                          a.trigger->observedAtMs == b.trigger->observedAtMs);
 }
 
 bool samePlan(const IrrigationPlan& a, const IrrigationPlan& b) {
@@ -128,8 +128,7 @@ Decision Irrigation::check(const SystemConfig& config, const IrrigationRequest& 
         const auto minute = request.trigger->minute;
         const auto item = std::find_if(rule.schedule.begin(), rule.schedule.end(),
                                        [minute](const auto& dose) { return dose.minuteOfDay == minute; });
-        if (!scheduleWindow_ || state_.date->schedulesSuspended || request.trigger->day != scheduleWindow_->day ||
-            minute != scheduleWindow_->minute || item == rule.schedule.end() ||
+        if (!scheduledTriggerCurrent(*request.trigger, *local_, now_) || item == rule.schedule.end() ||
             item->targetVolumeMl != request.dose.volumeMl) {
             return {Rejection::StaleTrigger};
         }
@@ -143,7 +142,7 @@ Decision Irrigation::check(const SystemConfig& config, const IrrigationRequest& 
         }
         const auto evidence = std::find_if(soil_.begin(), soil_.end(),
                                            [&zone](const auto& entry) { return entry.zoneId == zone.id; });
-        const auto stamp = request.trigger->sampleMs;
+        const auto stamp = request.trigger->observedAtMs;
         if (evidence == soil_.end() || !evidence->latestLow || evidence->lastSample != stamp ||
             stamp > now_ || now_ - stamp > config.readingValidityMs() ||
             rule.smartDoseMl != request.dose.volumeMl || request.trigger->day != local_->day) {

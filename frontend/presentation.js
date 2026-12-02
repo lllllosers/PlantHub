@@ -25,11 +25,12 @@ const automaticNames = {
 export function automaticStateText(runtime, irrigation) {
   if (!runtime) return '当前自动状态待同步';
   if (runtime.state === 'busy') {
+    const queued = runtime.candidate ? '已排队，' : '';
     if (irrigation?.phase === 'idle') {
-      if (!irrigation.stateReliable) return '等待运行状态保存';
-      if (!irrigation.group) return '等待设备调度';
+      if (!irrigation.stateReliable) return queued + '等待运行状态保存';
+      if (!irrigation.group) return queued + '等待设备调度';
     }
-    return '等待当前执行或结算';
+    return queued + '等待当前执行或结算';
   }
   return automaticNames[runtime.state] ?? '等待设备状态';
 }

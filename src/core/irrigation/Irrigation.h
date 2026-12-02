@@ -31,7 +31,7 @@ bool consistentClockSamples(const ClockSample& before, const ClockSample& after)
 struct Trigger {
     LocalDay day = 0;
     std::uint16_t minute = 0;
-    MonotonicMs sampleMs = 0;
+    MonotonicMs observedAtMs = 0;
 };
 
 struct ZoneDose {
@@ -253,6 +253,7 @@ private:
                                                 MonotonicMs atMs) const;
     void recoverPending();
     void observeSchedule(const SystemConfig& config, bool continuous, bool enteredNextMinute);
+    bool scheduledTriggerCurrent(const Trigger& trigger, const LocalTime& local, MonotonicMs atMs) const;
     void clearAutomatic();
     void cancelUnstartedAutomatic();
     void cancelCandidate(EntityId zoneId, IrrigationSource source);
@@ -291,7 +292,6 @@ private:
     std::optional<ClockSample> previousClock_;
     std::optional<ClockSample> continuityAnchor_;
     std::optional<LocalTime> local_;
-    std::optional<Trigger> scheduleWindow_;
     std::int16_t offsetMinutes_ = 0;
     std::vector<MonotonicMs> recentZoneEnds_;
     std::vector<MonotonicMs> recentChannelEnds_;

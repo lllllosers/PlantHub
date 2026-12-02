@@ -769,7 +769,7 @@ void test_cooling_from_manual_and_scheduled_survives_mode_change_and_reboot() {
     }
 }
 
-void test_scheduled_conflicts_use_zone_id_and_expire_without_catch_up() {
+void test_scheduled_conflicts_use_trigger_order_then_zone_id() {
     auto config = configuration();
     for (auto& zone : config.zones) {
         zone.rule.mode = AutoMode::Scheduled;
@@ -781,17 +781,109 @@ void test_scheduled_conflicts_use_zone_id_and_expire_without_catch_up() {
     TEST_ASSERT_EQUAL_UINT32(31, engine.activePlan()->request.dose.zoneId);
     expect(Rejection::Busy, engine.acceptAutomatic(config));
     complete(engine, start(engine, config));
-    clock(engine, config, 1'031, day + 60);
+    clock(engine, config, 60'000, day + 119);
+    clock(engine, config, 61'000, day + 120);
     expect(Rejection::None, engine.acceptAutomatic(config));
     TEST_ASSERT_EQUAL_UINT32(32, engine.activePlan()->request.dose.zoneId);
+    TEST_ASSERT_EQUAL_UINT16(1, engine.activePlan()->request.trigger->minute);
+    complete(engine, start(engine, config));
+    expect(Rejection::None, engine.acceptAutomatic(config));
+    TEST_ASSERT_EQUAL_UINT32(31, engine.activePlan()->request.dose.zoneId);
+    TEST_ASSERT_EQUAL_UINT16(2, engine.activePlan()->request.trigger->minute);
+    complete(engine, start(engine, config));
+    expect(Rejection::None, engine.acceptAutomatic(config));
+    TEST_ASSERT_EQUAL_UINT32(32, engine.activePlan()->request.dose.zoneId);
+    TEST_ASSERT_EQUAL_UINT16(2, engine.activePlan()->request.trigger->minute);
+    complete(engine, start(engine, config));
+    expect(Rejection::StaleTrigger, engine.acceptAutomatic(config));
+}
+
+void test_dense_schedules_wait_independently_and_expire_at_the_same_age() {
+    auto config = configuration();
+    config.zones[1].rule.mode = AutoMode::Scheduled;
+    config.zones[1].rule.schedule = {{1, 10}, {2, 20}, {3, 30}};
+    Irrigation engine(channels, Recovery::FirstInitialization, 0);
+    clock(engine, config, 0, day + 59);
+    clock(engine, config, 1'000, day + 60);
+    clock(engine, config, 60'000, day + 119);
+    clock(engine, config, 61'000, day + 120);
+    clock(engine, config, 120'000, day + 179);
+    clock(engine, config, 121'000, day + 180);
+    clock(engine, config, 300'999, day + 359);
+    expect(Rejection::None, engine.acceptAutomatic(config));
+    TEST_ASSERT_EQUAL_UINT32(10, engine.activePlan()->request.dose.volumeMl);
     save(engine);
-    clock(engine, config, 61'000, day + 123);
+    clock(engine, config, 301'000, day + 360);
     TEST_ASSERT_FALSE(engine.issueStart(config).has_value());
     save(engine);
-    expect(Rejection::StaleTrigger, engine.acceptAutomatic(config));
-    clock(engine, config, 117'000, day + 179);
-    clock(engine, config, 118'000, day + 180);
+    const auto cancelled = engine.takeRecord();
+    TEST_ASSERT_TRUE(cancelled.has_value());
+    TEST_ASSERT_TRUE(cancelled->result == IrrigationResult::Failed);
+    TEST_ASSERT_EQUAL_UINT32(0, cancelled->actualDurationMs.value_or(1));
+    clock(engine, config, 361'000, day + 420);
     expect(Rejection::None, engine.acceptAutomatic(config));
+    TEST_ASSERT_EQUAL_UINT32(30, engine.activePlan()->request.dose.volumeMl);
+    complete(engine, start(engine, config));
+    expect(Rejection::StaleTrigger, engine.acceptAutomatic(config));
+}
+
+void test_waiting_schedule_is_discarded_on_lost_time_stop_fault_config_or_restart() {
+    auto config = configuration();
+    config.zones[1].rule.mode = AutoMode::Scheduled;
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        Irrigation engine(channels, Recovery::FirstInitialization, 0);
+        clock(engine, config, 0, day + 59);
+        clock(engine, config, 1'000, day + 60);
+        const auto durable = save(engine);
+        const auto& zone = config.zones[1];
+        TEST_ASSERT_TRUE(engine.automaticView(config, zone, {1'000, day + 60}, nullptr).candidate);
+        if (scenario == 0) {
+            engine.observeTime(config, {2'000, {}});
+            clock(engine, config, 3'000, day + 62);
+        } else if (scenario == 1) {
+            engine.stopAll();
+            save(engine);
+            TEST_ASSERT_TRUE(engine.resumeAutomatic());
+            save(engine);
+        } else if (scenario == 2) {
+            expect(Rejection::None, engine.accept(config, manual(1)));
+            const auto permit = start(engine, config);
+            TEST_ASSERT_TRUE(engine.reportDeviceFault(permit.plan.executionId));
+            TEST_ASSERT_TRUE(engine.confirmStopped({permit.plan.executionId, 1'001, StopEvidence::Unknown, {}}));
+            save(engine);
+            TEST_ASSERT_TRUE(engine.unlockFault(true));
+            save(engine);
+        } else if (scenario == 3) {
+            engine.resetAutomatic();
+        } else {
+            Irrigation rebooted(channels, Recovery::Loaded, 0, durable);
+            clock(rebooted, config, 0, day + 63);
+            expect(Rejection::StaleTrigger, rebooted.acceptAutomatic(config));
+            continue;
+        }
+        expect(Rejection::StaleTrigger, engine.acceptAutomatic(config));
+    }
+}
+
+void test_waiting_schedule_is_discarded_at_window_or_day_end() {
+    for (const bool windowEnds : {false, true}) {
+        auto config = configuration();
+        config.autoIrrigationWindow = {windowEnds, 0, 1380};
+        auto& zone = config.zones[1];
+        zone.rule.mode = AutoMode::Scheduled;
+        const std::uint16_t minute = windowEnds ? 1379 : 1439;
+        zone.rule.schedule = {{minute, 30}};
+        const auto startUtc = day + minute * 60;
+        Irrigation engine(channels, Recovery::FirstInitialization, 0);
+        clock(engine, config, 0, startUtc - 1);
+        clock(engine, config, 1'000, startUtc);
+        save(engine);
+        TEST_ASSERT_TRUE(engine.automaticView(config, zone, {1'000, startUtc}, nullptr).candidate);
+        clock(engine, config, 60'000, startUtc + 59);
+        clock(engine, config, 61'000, startUtc + 60);
+        expect(Rejection::StaleTrigger, engine.acceptAutomatic(config));
+        TEST_ASSERT_FALSE(engine.automaticView(config, zone, {61'000, startUtc + 60}, nullptr).candidate);
+    }
 }
 
 void test_schedule_first_sync_jump_rewind_and_restart_do_not_repeat_fixed_minute() {
@@ -1112,7 +1204,10 @@ int main() {
     RUN_TEST(test_disabled_auto_window_still_enforces_midnight);
     RUN_TEST(test_automatic_modes_share_manual_quota_and_respect_pause);
     RUN_TEST(test_cooling_from_manual_and_scheduled_survives_mode_change_and_reboot);
-    RUN_TEST(test_scheduled_conflicts_use_zone_id_and_expire_without_catch_up);
+    RUN_TEST(test_scheduled_conflicts_use_trigger_order_then_zone_id);
+    RUN_TEST(test_dense_schedules_wait_independently_and_expire_at_the_same_age);
+    RUN_TEST(test_waiting_schedule_is_discarded_on_lost_time_stop_fault_config_or_restart);
+    RUN_TEST(test_waiting_schedule_is_discarded_at_window_or_day_end);
     RUN_TEST(test_schedule_first_sync_jump_rewind_and_restart_do_not_repeat_fixed_minute);
     RUN_TEST(test_date_rollover_waits_for_stable_time_and_reliable_settlement);
     RUN_TEST(test_timezone_change_cannot_reset_daily_quota_or_repeat_schedule);

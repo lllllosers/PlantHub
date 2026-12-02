@@ -33,6 +33,10 @@ $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 
 ## 构建与验证
 
+固定平台 55.03.36 的联网检查以 `platformio` 查找 Python 发行包，导致已安装的同源 Core 被误判为缺失。本地兼容性修正仅将 `$env:PLATFORMIO_CORE_DIR\platforms\espressif32\builder\penv_setup.py` 的 Core 依赖键和固定版本判断改为实际发行包名 `pioarduino-core`，沿用原官方归档 URL、6.1.18 版本约束及其他依赖检查。原文件备份在同目录的 `penv_setup.py.planthub-55.03.36.original`。需要撤销时，停止构建，核对备份 SHA-256 为 `cb78243c9c732452303b2ea10dfa7ab91ae0bb516b146669fe4b3e7939a15c67`，再由负责人授权恢复原文件。重装固定平台可能覆盖本地修正，届时重新核对。
+
+Windows 沙箱若无法创建 Core 目录的 `platforms.lock` 或启动 Xtensa，Codex 可通过单项沙箱外执行审批运行下方构建与测试。先核对现有工具及依赖，再按工具安装权限处理实际缺项。若 Native 报 `0xC0000139`，按[工具链](#工具链)核对 `libwinpthread-1.dll`，只在测试进程将正确的 MinGW `bin` 路径前置。
+
 ```powershell
 $plantHubPio = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\Scripts\pio.exe'
 & $plantHubPio run --disable-auto-clean -e planthub_rev_b

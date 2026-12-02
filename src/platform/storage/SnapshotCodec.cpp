@@ -244,7 +244,7 @@ constexpr auto plan = [](auto& io, auto& v) {
     return io.number(v.executionId) && io.number(request.requestId) &&
            io.choice(request.source, IrrigationSource::Smart) && dose(io, request.dose) &&
            io.optional(request.trigger, [](auto& archive, auto& trigger) {
-               // sampleMs 仅用于启动前的新鲜度判断。重启时待结算计划只用于保守结算。
+               // 触发的单调时刻只用于本次启动内的时效判断。重启时待结算计划只用于保守结算。
                return archive.number(trigger.day) && archive.number(trigger.minute);
            }) && io.number(v.pumpId) && io.number(v.channel) && io.number(v.flowMlPerMin) &&
            io.number(v.plannedMs) && io.number(v.maximumMs) && io.number(v.quotaDay);
