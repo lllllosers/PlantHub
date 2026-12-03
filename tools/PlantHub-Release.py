@@ -4,6 +4,7 @@ import argparse
 from datetime import date
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import zipfile
@@ -71,6 +72,27 @@ def write_zip(path, files):
             raise OSError(f"复核 {path.name} 失败。")
 
 
+def firmware_archive_note(version, archive, commit, changelog):
+    headings = re.split(r"(?m)^## ", changelog)
+    changes = next((section.partition("\n")[2].strip() for section in headings
+                    if section.partition("\n")[0].split(" · ", 1)[0] == f"v{version}"), "")
+    if not changes:
+        changes = "本版功能变化以对应变更记录或发布说明为准。"
+    return (
+        f"PlantHub {version} 固件归档\n\n"
+        "这套文件是 Rev B 应用软件的构建产物。适用于 ESP32-S3-DevKitC-1-N16R8。\n"
+        "适配版本的 BIN 可用于网页 OTA 或经核对的应用分区救援。空白主控首次安装请使用同构建的完整 USB 安装包。\n"
+        "这些文件不包含任何设备的 Wi-Fi、植物配置、用水账本或实际历史。\n"
+        "BIN 是供安装的应用程序，ELF 用于定位故障和调试，MAP 用于分析代码与内存占用。\n\n"
+        f"本版变化\n{changes}\n\n"
+        "本次已校验打包所用二进制。实物验收及发布状态以对应验收记录和发布说明为准。\n"
+        f"归档日期 {date.today().isoformat()}\n"
+        f"备份类型 构建固件归档\n源码提交 {commit or '未知（构建输入有未提交变更）'}\n"
+        f"开发板 {BOARD}\n"
+        + "".join(f"{name}  {len(data)} B  SHA-256 {sha256(data)}\n" for name, data in archive.items())
+    )
+
+
 def package(build, version, archive_root, release_root, tools):
     layout, binaries, archive, commit = load_build(build, version)
     archive_root.mkdir(parents=True, exist_ok=True)
@@ -81,12 +103,7 @@ def package(build, version, archive_root, release_root, tools):
         release_stage = Path(working_release) / "content"
         archive_stage.mkdir()
         release_stage.mkdir()
-        note = (
-            f"PlantHub {version} / Rev B\n归档日期 {date.today().isoformat()}\n"
-            f"设备 适用于 Rev B，未绑定特定主控\n备份类型 构建固件归档\n源码提交 {commit or '未知（构建输入有未提交变更）'}\n"
-            f"开发板 {BOARD}\n"
-            + "".join(f"{name}  {len(data)} B  SHA-256 {sha256(data)}\n" for name, data in archive.items())
-        )
+        note = firmware_archive_note(version, archive, commit, (tools.parent / "CHANGELOG.md").read_text(encoding="utf-8"))
         write_files(archive_stage, {**archive, "SHA256SUMS.txt": manifest(archive), "备份说明.txt": note.encode("utf-8")})
 
         usb = {
