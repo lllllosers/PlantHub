@@ -11,7 +11,7 @@ namespace planthub::platform {
 
 struct FirmwareDescriptor {
     char product[16] = "PlantHub.RevB";
-    char version[24] = "0.2.0-dev.3";
+    char version[24] = "0.2.0";
 };
 
 struct FirmwareIdentity {

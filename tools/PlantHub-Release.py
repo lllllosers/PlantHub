@@ -45,9 +45,12 @@ def load_build(build, version):
     elf = read_recorded(build / "firmware.elf")
     if sha256(elf) != elf_sha:
         raise ValueError("ELF 与应用镜像中的指纹不一致。")
+    commit = exported["source_commit"]
+    if "-" not in version and (not commit or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit)):
+        raise ValueError("正式版本须从已提交源码构建并导出布局。")
     archive = {"firmware.bin": binaries["firmware.bin"], "firmware.elf": elf,
                "firmware.map": read_recorded(build / "firmware.map")}
-    return layout, binaries, archive, exported["source_commit"]
+    return layout, binaries, archive, commit
 
 
 def manifest(files):
@@ -72,10 +75,14 @@ def write_zip(path, files):
             raise OSError(f"复核 {path.name} 失败。")
 
 
-def firmware_archive_note(version, archive, commit, changelog):
+def version_changes(version, changelog):
     headings = re.split(r"(?m)^## ", changelog)
     changes = next((section.partition("\n")[2].strip() for section in headings
                     if section.partition("\n")[0].split(" · ", 1)[0] == f"v{version}"), "")
+    return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", changes)
+
+
+def firmware_archive_note(version, archive, commit, changes):
     if not changes:
         changes = "本版功能变化以对应变更记录或发布说明为准。"
     return (
@@ -93,8 +100,24 @@ def firmware_archive_note(version, archive, commit, changelog):
     )
 
 
+def release_notes(version, layout, app, commit, changes, usb_name, ota_name):
+    if not changes:
+        raise ValueError("请在 CHANGELOG.md 中添加正式版本说明。")
+    return (
+        f"# PlantHub v{version} · Rev B\n\n{changes}\n\n"
+        "### 安装包及构建身份\n\n"
+        f"- USB 首次安装包 `{usb_name}`，用于兼容空白主控。\n"
+        f"- OTA 升级包 `{ota_name}`，用于已经支持网页 OTA 的兼容设备。\n"
+        "- 先核对 `SHA256SUMS.txt`，再按包内中文说明安装。两包应用 BIN 逐字节一致。\n"
+        f"- 应用源码 `{commit}`，应用 BIN {len(app):,} B。\n"
+        f"- 应用 BIN SHA-256 `{sha256(app)}`。\n"
+        f"- ELF 固件指纹 `{layout['elf_sha256']}`。\n"
+    ).encode("utf-8")
+
+
 def package(build, version, archive_root, release_root, tools):
     layout, binaries, archive, commit = load_build(build, version)
+    changes = version_changes(version, (tools.parent / "CHANGELOG.md").read_text(encoding="utf-8"))
     archive_root.mkdir(parents=True, exist_ok=True)
     release_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".固件-", dir=archive_root) as working_archive, \
@@ -103,7 +126,7 @@ def package(build, version, archive_root, release_root, tools):
         release_stage = Path(working_release) / "content"
         archive_stage.mkdir()
         release_stage.mkdir()
-        note = firmware_archive_note(version, archive, commit, (tools.parent / "CHANGELOG.md").read_text(encoding="utf-8"))
+        note = firmware_archive_note(version, archive, commit, changes)
         write_files(archive_stage, {**archive, "SHA256SUMS.txt": manifest(archive), "备份说明.txt": note.encode("utf-8")})
 
         usb = {
@@ -128,9 +151,14 @@ def package(build, version, archive_root, release_root, tools):
         with zipfile.ZipFile(usb_zip) as usb_package, zipfile.ZipFile(ota_zip) as ota_package:
             if usb_package.read("firmware.bin") != ota_package.read(app_name):
                 raise ValueError("USB 和 OTA 应用镜像字节不一致。")
-        write_files(release_stage, {"SHA256SUMS.txt": manifest({
+        delivery = {
             usb_zip.name: usb_zip.read_bytes(), ota_zip.name: ota_zip.read_bytes(),
-        })})
+        }
+        if "-" not in version:
+            notes = release_notes(version, layout, binaries["firmware.bin"], commit, changes, usb_zip.name, ota_zip.name)
+            write_files(release_stage, {"RELEASE-NOTES.md": notes})
+            delivery["RELEASE-NOTES.md"] = notes
+        write_files(release_stage, {"SHA256SUMS.txt": manifest(delivery)})
 
         index = 1
         while True:
@@ -147,6 +175,12 @@ def package(build, version, archive_root, release_root, tools):
                     break
             index += 1
     return archive_dir, release_dir
+
+
+def usage_notice(version):
+    if "-" in version:
+        return "开发候选版用于审查及经负责人授权的验收。"
+    return "使用范围为有人值守、可信家庭局域网的 Rev B 原型。"
 
 
 def usb_instructions(version):
@@ -169,7 +203,7 @@ $python = Join-Path $env:PLATFORMIO_CORE_DIR 'penv\\Scripts\\python.exe'
 在空闲且自动暂停时发送 FORMAT NEW LITTLEFS，核对 OK LITTLEFS READY 及 STATUS 的挂载状态。
 发送 AP START <自选 WPA2 密码>，连接返回的热点，按配网页选择 2.4 GHz Wi-Fi 并填写本次配网码。
 回到家庭 Wi-Fi 检查设备页、完成配置和标定。动力恢复及灌溉试验由负责人安排。
-开发候选版用于审查及经负责人授权的验收。
+{usage_notice(version)}
 """
 
 
@@ -180,7 +214,13 @@ def ota_instructions(version):
 待设备重启并核对版本、运行分区及完整固件指纹。检查配置、传感器、账本及历史。
 设备保持自动暂停，由用户检查后主动恢复。
 降级至 dev.1 前须确认选中配置仍为 PHCF v1。只要含非每日规则，dev.1 就无法读取 PHCF v2。
-首次安装请使用空白主控 USB 安装包。开发候选版用于审查及经负责人授权的验收。
+
+v0.1.0 设备的原有网页没有 OTA 入口。改用经负责人授权的 USB 应用分区更新。
+先确认备份可恢复，断开水泵动力及驱动输入，核对 Rev B 分区布局和实际启动槽。
+使用此包内已校验 BIN 更新实际应用槽，APP0 为 0x10000，APP1 为 0x410000。
+保留 Bootloader、分区表、otadata、NVS 和 LittleFS。独立校验写入后，再重启并检查数据和自动暂停。
+空白主控首次安装使用同版本的完整 USB 安装包。
+{usage_notice(version)}
 """
 
 
@@ -189,7 +229,7 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="应用描述符中的版本，如 0.2.0-dev.3")
+    parser.add_argument("--version", required=True, help="应用描述符中的版本，如 0.2.0")
     parser.add_argument("--check-build", action="store_true", help="离线校验构建产物和实际烧录地址")
     args = parser.parse_args()
     if not VERSION_PATTERN.fullmatch(args.version):
@@ -203,7 +243,7 @@ def main():
     else:
         archived, packaged = package(BUILD, args.version, ROOT / "backups" / "固件归档", ROOT / "release", ROOT / "tools")
         print("固件归档", archived)
-        print("候选安装包", packaged)
+        print("安装包", packaged)
 
 
 if __name__ == "__main__":
